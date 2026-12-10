@@ -477,14 +477,14 @@ fn current_unix_timestamp() -> i64 {
 pub fn key_is_expired(key_info: &KeyInfo) -> bool {
     key_info
         .expiration_time
-        .map(|time| time.timestamp() <= current_unix_timestamp())
+        .map(|time| time.as_second() <= current_unix_timestamp())
         .unwrap_or(false)
 }
 
 pub fn subkey_is_expired(subkey: &SubkeyInfo) -> bool {
     subkey
         .expiration_time
-        .map(|time| time.timestamp() <= current_unix_timestamp())
+        .map(|time| time.as_second() <= current_unix_timestamp())
         .unwrap_or(false)
 }
 
@@ -539,7 +539,7 @@ mod tests {
     #[cfg(unix)]
     use std::thread;
 
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use wecanencrypt::{
         create_key, create_key_simple, parse_key_bytes, revoke_key, CipherSuite, KeyStore,
         SubkeyFlags,
@@ -699,9 +699,9 @@ mod tests {
 
     #[test]
     fn rejects_expired_keys_for_signing_and_encryption() {
-        let creation_time = Utc::now() - Duration::days(3);
-        let primary_expiry = Utc::now() - Duration::days(1);
-        let subkey_expiry = Utc::now() - Duration::days(1);
+        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
+        let primary_expiry = Timestamp::now() - SignedDuration::from_hours(24);
+        let subkey_expiry = Timestamp::now() - SignedDuration::from_hours(24);
         let key = create_key(
             TEST_PASSWORD,
             &["Alice <alice@example.com>"],
@@ -722,8 +722,8 @@ mod tests {
 
     #[test]
     fn rejects_keys_with_only_expired_subkeys() {
-        let creation_time = Utc::now() - Duration::days(3);
-        let subkey_expiry = Utc::now() - Duration::days(1);
+        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
+        let subkey_expiry = Timestamp::now() - SignedDuration::from_hours(24);
         let key = create_key(
             TEST_PASSWORD,
             &["Alice <alice@example.com>"],
@@ -969,14 +969,14 @@ mod tests {
         let revoked = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
         let revoked = revoke_key(&revoked.secret_key, TEST_PASSWORD).unwrap();
 
-        let creation_time = Utc::now() - Duration::days(3);
+        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
         let expired = create_key(
             TEST_PASSWORD,
             &["Alice <alice@example.com>"],
             CipherSuite::Cv25519,
             Some(creation_time),
             None,
-            Some(Utc::now() - Duration::days(1)),
+            Some(Timestamp::now() - SignedDuration::from_hours(24)),
             SubkeyFlags::all(),
             false,
             true,

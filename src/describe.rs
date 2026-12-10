@@ -65,17 +65,17 @@ pub fn format_key_info(key_data: &[u8], key_info: &KeyInfo) -> String {
     ));
     out.push_str(&format!(
         "     Created:  {}\n",
-        key_info.creation_time.format(TIME_FMT)
+        key_info.creation_time.strftime(TIME_FMT)
     ));
     if let Some(ref exp) = key_info.expiration_time {
-        out.push_str(&format!("     Expires:  {}\n", exp.format(TIME_FMT)));
+        out.push_str(&format!("     Expires:  {}\n", exp.strftime(TIME_FMT)));
     } else {
         out.push_str("     Expires:  never\n");
     }
 
     if key_info.is_revoked {
         if let Some(ref rev) = key_info.revocation_time {
-            out.push_str(&format!("     Revoked:  {}\n", rev.format(TIME_FMT)));
+            out.push_str(&format!("     Revoked:  {}\n", rev.strftime(TIME_FMT)));
         } else {
             out.push_str("     Revoked:  yes\n");
         }
@@ -107,7 +107,7 @@ pub fn format_key_info(key_data: &[u8], key_info: &KeyInfo) -> String {
             ));
             out.push_str(&format!(
                 "                 Created:  {}\n",
-                sk.creation_time.format(TIME_FMT)
+                sk.creation_time.strftime(TIME_FMT)
             ));
             // Mirror the primary key's behavior: never-expiring
             // subkeys still get an "Expires: never" line so the per-
@@ -117,7 +117,7 @@ pub fn format_key_info(key_data: &[u8], key_info: &KeyInfo) -> String {
             if let Some(t) = sk.expiration_time {
                 out.push_str(&format!(
                     "                 Expires:  {}\n",
-                    t.format(TIME_FMT)
+                    t.strftime(TIME_FMT)
                 ));
             } else {
                 out.push_str("                 Expires:  never\n");

@@ -679,7 +679,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use jiff::{SignedDuration, Timestamp};
     use wecanencrypt::{
         create_key, create_key_simple, parse_key_bytes, revoke_key, CipherSuite, SubkeyFlags,
     };
@@ -735,8 +735,8 @@ mod tests {
 
     #[test]
     fn sign_detached_rejects_expired_key() {
-        let creation_time = Utc::now() - Duration::days(3);
-        let expiry = Utc::now() - Duration::days(1);
+        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
+        let expiry = Timestamp::now() - SignedDuration::from_hours(24);
         let key = create_key(
             "pw",
             &["Alice <alice@example.com>"],
