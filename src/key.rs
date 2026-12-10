@@ -8,7 +8,7 @@
 //! Ported from `tumpa/src-tauri/src/commands/keystore.rs` (without the
 //! `#[tauri::command]` / `State<_>` wiring).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use wecanencrypt::{
     add_uid as we_add_uid, create_key, export_public_for_autocrypt as we_export_autocrypt,
     parse_key_bytes, revoke_key as we_revoke_key, revoke_uid as we_revoke_uid, update_password,
@@ -27,7 +27,7 @@ pub struct GenerateKeyParams {
     /// Cipher suite to use.
     pub cipher_suite: CipherSuite,
     /// Primary and subkey expiry (`None` = never).
-    pub expiry: Option<DateTime<Utc>>,
+    pub expiry: Option<Timestamp>,
     /// Which subkeys to generate.
     pub subkey_flags: SubkeyFlags,
     /// Whether the primary key can sign.
@@ -218,7 +218,7 @@ pub fn change_password(
 pub fn update_expiry(
     store: &KeyStore,
     fingerprint: &str,
-    expiry: DateTime<Utc>,
+    expiry: Timestamp,
     password: &Passphrase,
 ) -> Result<KeyInfo> {
     let (cert_data, info) = store
@@ -254,7 +254,7 @@ pub fn update_subkey_expiry(
     store: &KeyStore,
     fingerprint: &str,
     subkey_fingerprints: &[&str],
-    expiry: DateTime<Utc>,
+    expiry: Timestamp,
     password: &Passphrase,
 ) -> Result<KeyInfo> {
     let (cert_data, _) = store
@@ -288,7 +288,7 @@ pub fn available_subkeys(store: &KeyStore, fingerprint: &str) -> Result<SubkeyAv
         .get_key_info(fingerprint)
         .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut avail = SubkeyAvailability {
         primary_can_sign: info.can_primary_sign,
         signing_subkey: false,

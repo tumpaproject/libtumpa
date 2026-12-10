@@ -3,7 +3,7 @@
 //! Every test uses [`KeyStore::open_in_memory`] so the tumpa `~/.tumpa`
 //! directory is never touched.
 
-use chrono::{Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use libtumpa::{
     decrypt, encrypt, key,
     sign::{self, Secret, SecretRequest, SignBackend},
@@ -113,7 +113,7 @@ fn expiry_updates_propagate_to_subkeys() {
     )
     .unwrap();
 
-    let new_expiry = Utc::now() + Duration::days(365);
+    let new_expiry = Timestamp::now() + SignedDuration::from_hours(365 * 24);
     let updated = key::update_expiry(&store, &info.fingerprint, new_expiry, &pw("pw")).unwrap();
 
     assert!(updated.expiration_time.is_some());

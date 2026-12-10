@@ -2,7 +2,7 @@
 //!
 //! Ported from `tumpa/src-tauri/src/commands/card.rs`.
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use wecanencrypt::card::{update_primary_expiry_on_card, update_subkeys_expiry_on_card};
 use wecanencrypt::{KeyInfo, KeyStore, KeyType};
 
@@ -10,8 +10,8 @@ use super::require_safe_implicit_card_target;
 use crate::error::{Error, Result};
 use crate::Pin;
 
-fn expiry_seconds_from_now(expiry: DateTime<Utc>) -> Result<u64> {
-    let seconds = (expiry - Utc::now()).num_seconds();
+fn expiry_seconds_from_now(expiry: Timestamp) -> Result<u64> {
+    let seconds = (expiry - Timestamp::now()).as_secs();
     if seconds <= 0 {
         return Err(Error::InvalidInput("expiry must be in the future".into()));
     }
@@ -27,7 +27,7 @@ fn expiry_seconds_from_now(expiry: DateTime<Utc>) -> Result<u64> {
 pub fn update_key_expiry_on_card(
     store: &KeyStore,
     key_fingerprint: &str,
-    expiry: DateTime<Utc>,
+    expiry: Timestamp,
     pin: &Pin,
     ident: Option<&str>,
 ) -> Result<KeyInfo> {
@@ -74,7 +74,7 @@ pub fn update_selected_subkeys_expiry_on_card(
     store: &KeyStore,
     key_fingerprint: &str,
     subkey_fingerprints: &[&str],
-    expiry: DateTime<Utc>,
+    expiry: Timestamp,
     pin: &Pin,
     ident: Option<&str>,
 ) -> Result<KeyInfo> {
