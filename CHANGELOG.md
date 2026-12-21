@@ -1,12 +1,26 @@
 # Changelog
 
-## [Unreleased]
+## [0.5.1] - 2026-12-21
 
-- Upgrade to wecanencrypt 0.19.0 and pgp 0.23.0. Revocation tests use rand 0.10.
+### Added
+
 - Generate all six post-quantum suites as V6 software keys. Resolve V6
   fingerprints for signing, verification, encryption and decryption.
+
+### Fixed
+
+- Refresh cached V4 key expirations when opening existing keystores. Adding
+  a user ID no longer restores an expired certification's key lifetime
+  when another user ID remains valid without an expiry.
+- Require a live, verified self-signature for V4 data signing.
 - Skip smartcard discovery for post-quantum keys and reject explicit card
   operations before accessing hardware.
+
+### Changed
+
+- Upgrade to wecanencrypt 0.19.1 and pgp 0.23.0. Refresh compatible
+  dependencies and use rand 0.10 for revocation tests.
+- Update sccache to 0.22.0 and softprops/action-gh-release to 3.1.0.
 - Remove the obsolete dependency audit exceptions.
 
 ## [0.5.0] - 2026-12-10
