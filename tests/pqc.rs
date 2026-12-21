@@ -170,9 +170,13 @@ fn all_v6_suites() {
 fn reject_pqc_before_accessing_a_card() {
     use libtumpa::{card, card::upload, Error};
     let store = KeyStore::open_in_memory().unwrap();
+    #[cfg(feature = "card")]
+    assert!(card::link::auto_detect(&store).unwrap().is_empty());
     let pw = Passphrase::new(String::new());
     for suite in [CipherSuite::MlDsa65Ed25519, CipherSuite::Ed25519MlKem768] {
         let info = key::generate_and_import(&store, params(suite), &pw).unwrap();
+        #[cfg(feature = "card")]
+        assert!(card::link::auto_detect(&store).unwrap().is_empty());
         let fp = &info.fingerprint;
         let public = key::export_public_armored(&store, fp).unwrap();
         let expiry = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(48);

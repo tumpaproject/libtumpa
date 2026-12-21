@@ -255,6 +255,7 @@ pub fn auto_link_after_upload(
 }
 
 /// Scan every connected card and report matches against the keystore.
+/// Skip PC/SC when the store contains no card-compatible certificates.
 ///
 /// **PCSC-only.** Enumeration is a desktop concept; on mobile each
 /// card session is established explicitly via the UI, so auto-detect
@@ -265,11 +266,6 @@ pub fn auto_link_after_upload(
 /// fingerprints are typically lowercase while the keystore uses uppercase).
 #[cfg(feature = "card")]
 pub fn auto_detect(store: &KeyStore) -> Result<Vec<CardKeyDetection>> {
-    let cards = list_all_cards().map_err(|e| Error::Card(e.to_string()))?;
-    if cards.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let mut certs = store
         .list_keys()
         .map_err(|e| Error::KeyStore(format!("list_keys: {e}")))?;
@@ -278,6 +274,7 @@ pub fn auto_detect(store: &KeyStore) -> Result<Vec<CardKeyDetection>> {
         return Ok(Vec::new());
     }
 
+    let cards = list_all_cards().map_err(|e| Error::Card(e.to_string()))?;
     let mut results = Vec::new();
     for card in &cards {
         let info = match get_card_details(Some(&card.ident)) {
