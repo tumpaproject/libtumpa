@@ -31,12 +31,13 @@ pub fn update_key_expiry_on_card(
     pin: &Pin,
     ident: Option<&str>,
 ) -> Result<KeyInfo> {
-    require_safe_implicit_card_target(ident)?;
     let seconds = expiry_seconds_from_now(expiry)?;
 
-    let (_cert_data, info) = store
-        .get_key(key_fingerprint)
+    let info = store
+        .get_key_info(key_fingerprint)
         .map_err(|e| Error::KeyNotFound(format!("{key_fingerprint}: {e}")))?;
+    super::ensure_card_supported(&info)?;
+    require_safe_implicit_card_target(ident)?;
 
     let armored = store
         .export_key_armored(key_fingerprint)
@@ -78,13 +79,14 @@ pub fn update_selected_subkeys_expiry_on_card(
     pin: &Pin,
     ident: Option<&str>,
 ) -> Result<KeyInfo> {
-    require_safe_implicit_card_target(ident)?;
     let seconds = expiry_seconds_from_now(expiry)?;
 
     let armored = store
         .export_key_armored(key_fingerprint)
         .map_err(|e| Error::KeyStore(format!("export_key_armored: {e}")))?;
 
+    super::check_card_key(armored.as_bytes())?;
+    require_safe_implicit_card_target(ident)?;
     let updated = update_subkeys_expiry_on_card(
         armored.as_bytes(),
         subkey_fingerprints,

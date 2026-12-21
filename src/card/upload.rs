@@ -8,7 +8,7 @@ use wecanencrypt::card::{
     get_card_details, reset_card, upload_key_to_card as we_upload_key_to_card,
     upload_primary_key_to_card, upload_subkey_by_fingerprint, CardKeySlot,
 };
-use wecanencrypt::{parse_key_bytes, update_password, KeyAlgorithm, KeyInfo, KeyStore, KeyType};
+use wecanencrypt::{update_password, KeyAlgorithm, KeyInfo, KeyStore, KeyType};
 
 use super::{link, require_safe_implicit_card_target};
 use crate::error::{Error, Result};
@@ -138,8 +138,6 @@ pub fn upload(
     which: u8,
     ident: Option<&str>,
 ) -> Result<()> {
-    require_safe_implicit_card_target(ident)?;
-
     if which == 0 {
         return Err(Error::InvalidInput(
             "must select at least one slot to upload".into(),
@@ -152,11 +150,12 @@ pub fn upload(
         ));
     }
 
-    let (cert_data, _) = store
+    let (cert_data, cert_info) = store
         .get_key(key_fingerprint)
         .map_err(|e| Error::KeyNotFound(format!("{key_fingerprint}: {e}")))?;
 
-    let cert_info = parse_key_bytes(&cert_data, true)?;
+    super::ensure_card_supported(&cert_info)?;
+    require_safe_implicit_card_target(ident)?;
 
     if which & flags::SIGNING_SUBKEY != 0 {
         cert_info
@@ -262,7 +261,7 @@ pub fn upload(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wecanencrypt::{create_key, CipherSuite, SubkeyFlags};
+    use wecanencrypt::{create_key, parse_key_bytes, CipherSuite, SubkeyFlags};
 
     fn info_for(suite: CipherSuite) -> KeyInfo {
         let key = create_key(

@@ -114,7 +114,7 @@ pub fn verify_detached(store: &KeyStore, data: &[u8], sig_bytes: &[u8]) -> Resul
     if valid {
         let verifier_fp = issuer_ids
             .iter()
-            .find(|id| id.len() == 40)
+            .find(|id| matches!(id.len(), 40 | 64))
             .cloned()
             .unwrap_or_else(|| cert_info.fingerprint.clone())
             .to_uppercase();
@@ -205,7 +205,7 @@ pub fn verify_inline(store: &KeyStore, signed_message: &[u8]) -> Result<VerifyOu
         if verify_signature_with_cert(&cert, &issuer_ids, sig, normalized_text.as_bytes()) {
             let verifier_fp = issuer_ids
                 .iter()
-                .find(|id| id.len() == 40)
+                .find(|id| matches!(id.len(), 40 | 64))
                 .cloned()
                 .unwrap_or_else(|| cert_info.fingerprint.clone())
                 .to_uppercase();
@@ -234,14 +234,17 @@ pub fn verify_inline(store: &KeyStore, signed_message: &[u8]) -> Result<VerifyOu
     }
 }
 
-/// Pick a displayable key-id form from a list of issuer IDs (16-char key
-/// IDs, 40-char fingerprints, or hex of either).
+/// V4 key IDs use the low 64 bits of the fingerprint, V6 the high 64 bits.
 fn issuer_key_id_for_display(issuer_ids: &[String]) -> String {
     if let Some(kid) = issuer_ids.iter().find(|id| id.len() == 16) {
         return kid.to_uppercase();
     }
-    if let Some(fp) = issuer_ids.iter().find(|id| id.len() == 40) {
-        return fp[24..].to_uppercase();
+    for fp in issuer_ids {
+        match fp.len() {
+            40 => return fp[24..].to_uppercase(),
+            64 => return fp[..16].to_uppercase(),
+            _ => continue,
+        }
     }
     issuer_ids
         .first()

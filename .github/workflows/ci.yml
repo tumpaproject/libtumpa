@@ -131,11 +131,15 @@ jobs:
       - name: cargo test (all-features)
         run: cargo test --locked --all-features
 
+      # SLH-DSA generation is expensive in debug builds.
+      - name: cargo test (V6 post-quantum suites)
+        run: cargo test --locked --release --test pqc
+
       # Card tests — anything gated behind `#[ignore]` that needs a real
       # PC/SC reader. With jcecard running above, --ignored pulls them
       # in. `--test-threads=1` because a card is a single serial device.
       - name: cargo test card (ignored)
-        run: cargo test --locked --all-features -- --ignored --test-threads=1
+        run: cargo test --locked --all-features --test card_integration -- --ignored --test-threads=1
 
       - name: cargo doc
         run: cargo doc --locked --all-features --no-deps

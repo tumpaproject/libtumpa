@@ -37,21 +37,77 @@ pub use wecanencrypt::Error as WecanencryptError;
 // is built to enforce. Consumers who need a factory reset must go
 // through the guarded wrapper.
 pub use wecanencrypt::card::{
-    decrypt_bytes_on_card, get_card_details, sign_bytes_detached_on_card, CardInfo, CardKeyMatch,
-    CardSummary, KeySlot, TouchMode,
+    get_card_details, CardInfo, CardKeyMatch, CardSummary, KeySlot, TouchMode,
 };
+use wecanencrypt::KeyInfo;
 
 // Card enumeration is PCSC-only. Under `card-mobile` the mobile UI
 // establishes a single session explicitly via the tauri plugin, so
 // these aren't needed.
 #[cfg(feature = "card")]
-pub use wecanencrypt::card::{find_cards_for_key, is_card_connected, list_all_cards};
+pub use wecanencrypt::card::{is_card_connected, list_all_cards};
 
-#[allow(unused_imports)]
 use crate::error::{Error, Result};
 
 /// Which key slot to target during upload / admin / expiry operations.
 pub use wecanencrypt::card::upload::CardKeySlot;
+
+/// Reject software-only certificates before accessing a card. Check subkeys
+/// too, since the Ed25519 migration suite has a classical primary key.
+pub fn ensure_card_supported(info: &KeyInfo) -> Result<()> {
+    let algorithms = std::iter::once(info.primary_algorithm_detail)
+        .chain(info.subkeys.iter().map(|sk| sk.algorithm_detail));
+    for algorithm in algorithms {
+        if crate::key::is_pqc_algorithm(algorithm) {
+            return Err(Error::CardUnsupportedAlgorithm {
+                card: "OpenPGP smartcard".into(),
+                algorithm: algorithm.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_card_key(data: &[u8]) -> Result<()> {
+    ensure_card_supported(&wecanencrypt::parse_key_bytes(data, true)?)
+}
+
+// Keep the original wecanencrypt result type for the low-level card API.
+fn check_public_key(public_key: &[u8]) -> wecanencrypt::Result<()> {
+    ensure_card_supported(&wecanencrypt::parse_key_bytes(public_key, true)?)
+        .map_err(|e| wecanencrypt::Error::UnsupportedAlgorithm(e.to_string()))
+}
+
+/// Sign with a hardware-supported certificate.
+pub fn sign_bytes_detached_on_card(
+    data: &[u8],
+    public_key: &[u8],
+    pin: &[u8],
+    ident: Option<&str>,
+) -> wecanencrypt::Result<String> {
+    check_public_key(public_key)?;
+    wecanencrypt::card::sign_bytes_detached_on_card(data, public_key, pin, ident)
+}
+
+/// Decrypt with a hardware-supported certificate.
+pub fn decrypt_bytes_on_card(
+    data: &[u8],
+    public_key: &[u8],
+    pin: &[u8],
+    ident: Option<&str>,
+) -> wecanencrypt::Result<Vec<u8>> {
+    check_public_key(public_key)?;
+    wecanencrypt::card::decrypt_bytes_on_card(data, public_key, pin, ident)
+}
+
+/// Software-only certificates have no matching cards.
+#[cfg(feature = "card")]
+pub fn find_cards_for_key(key_data: &[u8]) -> wecanencrypt::Result<Vec<CardKeyMatch>> {
+    if ensure_card_supported(&wecanencrypt::parse_key_bytes(key_data, true)?).is_err() {
+        return Ok(Vec::new());
+    }
+    wecanencrypt::card::find_cards_for_key(key_data)
+}
 
 /// Assert that the card we are about to operate on is unambiguous:
 ///
