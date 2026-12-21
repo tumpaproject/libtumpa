@@ -10,7 +10,7 @@ use crate::revocation::signer_is_revoked;
 use crate::store;
 use crate::Passphrase;
 
-/// Key IDs a ciphertext is encrypted for.
+/// Visible recipient key IDs (V4) or fingerprints (V6).
 pub fn recipients_of(ciphertext: &[u8]) -> Result<Vec<String>> {
     wecanencrypt::bytes_encrypted_for(ciphertext)
         .map_err(|e| Error::Decrypt(format!("bytes_encrypted_for: {e}")))
@@ -22,13 +22,11 @@ pub fn find_software_decryption_key(
     store: &KeyStore,
     ciphertext: &[u8],
 ) -> Result<Option<(Vec<u8>, KeyInfo)>> {
-    let key_ids = recipients_of(ciphertext)?;
-    for kid in &key_ids {
-        if let Ok(Some(data)) = store.find_by_key_id(kid) {
-            let info = wecanencrypt::parse_key_bytes(&data, true)?;
-            if info.is_secret {
-                return Ok(Some((data, info)));
-            }
+    for recipient in recipients_of(ciphertext)? {
+        match store::resolve_recipient(store, &recipient) {
+            Ok((data, info)) if info.is_secret => return Ok(Some((data, info))),
+            Ok(_) | Err(Error::KeyNotFound(_)) => continue,
+            Err(e) => return Err(e),
         }
     }
     Ok(None)
@@ -72,7 +70,7 @@ pub enum DecryptVerifyOutcome {
     /// the keystore.
     UnknownKey {
         /// Issuer ids extracted from the inner signature, uppercase hex
-        /// (40-char fingerprints and/or 16-char key ids).
+        /// (40- or 64-character fingerprints and/or 16-character key IDs).
         issuer_ids: Vec<String>,
     },
 }
@@ -217,7 +215,21 @@ mod card_decryption {
         store: &KeyStore,
         ciphertext: &[u8],
     ) -> Result<Option<DecryptionCard>> {
-        let key_ids = recipients_of(ciphertext)?;
+        // Avoid opening a reader for software-only recipients. V6 PKESKs
+        // identify the encryption subkey by its complete fingerprint.
+        let mut recipients = Vec::new();
+        for id in recipients_of(ciphertext)? {
+            match store::resolve_recipient(store, &id) {
+                Ok((_, info)) if crate::card::ensure_card_supported(&info).is_ok() => {
+                    recipients.push(id);
+                }
+                Ok(_) | Err(Error::KeyNotFound(_)) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        if recipients.is_empty() {
+            return Ok(None);
+        }
         let cards = list_all_cards().map_err(|e| Error::Card(e.to_string()))?;
 
         for card in cards {
@@ -230,18 +242,18 @@ mod card_decryption {
                 continue;
             };
             let enc_fp_upper = enc_fp.to_uppercase();
-            let enc_kid = if enc_fp_upper.len() >= 16 {
-                &enc_fp_upper[enc_fp_upper.len() - 16..]
-            } else {
-                enc_fp_upper.as_str()
-            };
-            let matches = key_ids.iter().any(|kid| kid.to_uppercase() == enc_kid);
+            let matches = recipients
+                .iter()
+                .any(|id| id == &enc_fp_upper || (id.len() == 16 && enc_fp_upper.ends_with(id)));
             if !matches {
                 continue;
             }
 
             if let Ok(Some(key_data)) = store.find_by_subkey_fingerprint(&enc_fp_upper) {
                 let key_info = wecanencrypt::parse_key_bytes(&key_data, false)?;
+                if crate::card::ensure_card_supported(&key_info).is_err() {
+                    continue;
+                }
                 return Ok(Some(DecryptionCard {
                     card,
                     encryption_fingerprint: enc_fp_upper,
@@ -262,6 +274,7 @@ mod card_decryption {
         pin: &Pin,
         ident: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>> {
+        crate::card::check_card_key(key_data)?;
         let plaintext =
             wecanencrypt::card::decrypt_bytes_on_card(ciphertext, key_data, pin.as_slice(), ident)
                 .map_err(|e| Error::Card(format!("decrypt_bytes_on_card: {e}")))?;
@@ -284,6 +297,7 @@ mod card_decryption {
         pin: &Pin,
         ident: Option<&str>,
     ) -> Result<super::DecryptVerifyResult> {
+        crate::card::check_card_key(key_data)?;
         let mut resolved_signer: Option<KeyInfo> = None;
 
         let result = wecanencrypt::card::decrypt_and_verify_on_card(

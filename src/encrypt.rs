@@ -174,6 +174,7 @@ mod card_encryption {
         plaintext: &[u8],
         armor: bool,
     ) -> Result<Vec<u8>> {
+        crate::card::check_card_key(signer_public_key)?;
         let key_data_list = resolve_recipient_keys(store, recipients)?;
         let key_refs: Vec<&[u8]> = key_data_list.iter().map(|d| d.as_slice()).collect();
 
@@ -211,6 +212,7 @@ mod card_encryption {
         plaintext: &[u8],
         armor: bool,
     ) -> Result<Vec<u8>> {
+        crate::card::check_card_key(signer_public_key)?;
         ensure_at_least_one_recipient(visible_recipients, hidden_recipients)?;
         let visible_data = resolve_recipient_keys(store, visible_recipients)?;
         let hidden_data = resolve_recipient_keys(store, hidden_recipients)?;

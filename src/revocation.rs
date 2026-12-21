@@ -47,7 +47,7 @@ pub(crate) mod test_support {
     use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
     use pgp::ser::Serialize;
     use pgp::types::{KeyDetails as _, KeyVersion, Password, Timestamp};
-    use rand::thread_rng;
+    use rand::rng;
 
     /// Parse an armored or binary transferable secret key used by a test.
     ///
@@ -82,7 +82,7 @@ pub(crate) mod test_support {
         // Bind the revocation cryptographically to this certificate's primary
         // key and identify that issuer in standard signature subpackets.
         let mut config = SignatureConfig::from_key(
-            thread_rng(),
+            &mut rng(),
             &key.primary_key,
             SignatureType::SubkeyRevocation,
         )

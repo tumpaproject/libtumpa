@@ -19,7 +19,7 @@ use crate::{Passphrase, Pin};
 
 /// Parse a tumpa-cli / GnuPG-style digest-algo name into a `HashAlgorithm`.
 ///
-/// Accepts SHA256, SHA384, and SHA512 (case-insensitive). Any combination
+/// Accepts SHA256, SHA384, SHA512, SHA3-256 and SHA3-512 (case-insensitive). Any combination
 /// of `-`, `_`, or space characters is stripped from the input before
 /// matching, so `"SHA-256"`, `"sha_512"`, and `"SHA 384"` all work.
 /// `SHA2` prefixes are also accepted (`"SHA2-256"`, `"SHA2_512"`, …)
@@ -39,9 +39,11 @@ pub fn parse_digest_algo(s: &str) -> Result<HashAlgorithm> {
         "SHA256" | "SHA2256" => Ok(HashAlgorithm::Sha256),
         "SHA384" | "SHA2384" => Ok(HashAlgorithm::Sha384),
         "SHA512" | "SHA2512" => Ok(HashAlgorithm::Sha512),
+        "SHA3256" => Ok(HashAlgorithm::Sha3_256),
+        "SHA3512" => Ok(HashAlgorithm::Sha3_512),
         _ => Err(Error::InvalidInput(format!(
             "unsupported digest algorithm '{s}'; \
-             accepted values: SHA256, SHA384, SHA512"
+             accepted values: SHA256, SHA384, SHA512, SHA3-256, SHA3-512"
         ))),
     }
 }
@@ -82,9 +84,8 @@ pub fn sign_detached_with_key_and_hash(
 /// (`-----BEGIN PGP SIGNED MESSAGE-----`) message with the original text
 /// embedded.
 ///
-/// Cleartext signatures are text-only by definition; binary input may
-/// roundtrip but is not the supported use case. There is no card-based
-/// equivalent today — for card-only keys use [`sign_detached`].
+/// Input must be UTF-8. One optional leading UTF-8 BOM is removed.
+/// Use [`sign_detached`] to sign arbitrary bytes.
 pub fn sign_cleartext_with_key(
     key_data: &[u8],
     data: &[u8],
@@ -123,7 +124,7 @@ pub fn dearmor_detached_signature(armored: &[u8]) -> Result<Vec<u8>> {
 #[cfg(feature = "card")]
 mod card_signing {
     use super::*;
-    use wecanencrypt::card::{find_cards_for_key, CardKeyMatch, KeySlot};
+    use crate::card::{check_card_key, find_cards_for_key, CardKeyMatch, KeySlot};
 
     /// Find a connected card that holds a signing-capable slot for this key.
     pub fn find_signing_card(key_data: &[u8]) -> Result<Option<CardKeyMatch>> {
@@ -151,6 +152,7 @@ mod card_signing {
         pin: &Pin,
         ident: Option<&str>,
     ) -> Result<String> {
+        check_card_key(key_data)?;
         wecanencrypt::card::sign_bytes_detached_on_card(data, key_data, pin.as_slice(), ident)
             .map_err(|e| Error::Card(format!("sign_bytes_detached_on_card: {e}")))
     }
@@ -167,6 +169,7 @@ mod card_signing {
         pin: &Pin,
         ident: Option<&str>,
     ) -> Result<Vec<u8>> {
+        check_card_key(key_data)?;
         wecanencrypt::card::sign_text_cleartext_on_card(data, key_data, pin.as_slice(), ident)
             .map_err(|e| Error::Card(format!("sign_text_cleartext_on_card: {e}")))
     }
@@ -980,6 +983,14 @@ mod tests {
         );
         assert_eq!(parse_digest_algo("SHA384").unwrap(), HashAlgorithm::Sha384);
         assert_eq!(parse_digest_algo("SHA512").unwrap(), HashAlgorithm::Sha512);
+        assert_eq!(
+            parse_digest_algo("SHA3-256").unwrap(),
+            HashAlgorithm::Sha3_256
+        );
+        assert_eq!(
+            parse_digest_algo("sha3_512").unwrap(),
+            HashAlgorithm::Sha3_512
+        );
     }
 
     #[test]

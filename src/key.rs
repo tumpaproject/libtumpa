@@ -10,21 +10,48 @@
 
 use jiff::Timestamp;
 use wecanencrypt::{
-    add_uid as we_add_uid, create_key, export_public_for_autocrypt as we_export_autocrypt,
-    parse_key_bytes, revoke_key as we_revoke_key, revoke_uid as we_revoke_uid, update_password,
-    update_primary_expiry, update_subkeys_expiry, CipherSuite, GeneratedKey, KeyInfo, KeyStore,
-    KeyType, SubkeyFlags,
+    add_uid as we_add_uid, create_key, create_key_v6,
+    export_public_for_autocrypt as we_export_autocrypt, parse_key_bytes,
+    revoke_key as we_revoke_key, revoke_uid as we_revoke_uid, update_password,
+    update_primary_expiry, update_subkeys_expiry, CipherSuite, GeneratedKey, KeyAlgorithm, KeyInfo,
+    KeyStore, KeyType, SubkeyFlags,
 };
 
 use crate::error::{Error, Result};
 use crate::Passphrase;
+
+/// Software-only suites generated as V6, including the Ed25519 migration
+/// suite whose post-quantum component is its encryption subkey.
+pub const PQC_V6_SUITES: &[CipherSuite] = &[
+    CipherSuite::MlDsa65Ed25519,
+    CipherSuite::MlDsa87Ed448,
+    CipherSuite::SlhDsaShake128s,
+    CipherSuite::SlhDsaShake128f,
+    CipherSuite::SlhDsaShake256s,
+    CipherSuite::Ed25519MlKem768,
+];
+
+/// Whether a primary key or subkey uses a post-quantum algorithm.
+pub fn is_pqc_algorithm(algorithm: KeyAlgorithm) -> bool {
+    use KeyAlgorithm::*;
+    matches!(
+        algorithm,
+        MlDsa65Ed25519
+            | MlDsa87Ed448
+            | SlhDsaShake128s
+            | SlhDsaShake128f
+            | SlhDsaShake256s
+            | MlKem768X25519
+            | MlKem1024X448
+    )
+}
 
 /// Parameters for generating a new key.
 #[derive(Debug, Clone)]
 pub struct GenerateKeyParams {
     /// UIDs (each should be `"Name <email>"` format).
     pub uids: Vec<String>,
-    /// Cipher suite to use.
+    /// Suites in [`PQC_V6_SUITES`] generate V6 keys. Classical suites use V4.
     pub cipher_suite: CipherSuite,
     /// Primary and subkey expiry (`None` = never).
     pub expiry: Option<Timestamp>,
@@ -52,7 +79,12 @@ impl Default for GenerateKeyParams {
 /// out of scope.
 pub fn generate(params: GenerateKeyParams, password: &Passphrase) -> Result<GeneratedKey> {
     let uid_refs: Vec<&str> = params.uids.iter().map(|s| s.as_str()).collect();
-    let result = create_key(
+    let create = if PQC_V6_SUITES.contains(&params.cipher_suite) {
+        create_key_v6
+    } else {
+        create_key
+    };
+    let result = create(
         password.as_str(),
         &uid_refs,
         params.cipher_suite,

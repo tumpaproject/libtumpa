@@ -47,7 +47,13 @@ pub fn format_key_info(key_data: &[u8], key_info: &KeyInfo) -> String {
     let primary_algo = wecanencrypt::get_key_cipher_details(key_data)
         .ok()
         .and_then(|details| details.into_iter().next())
-        .map(|d| format_algo(&d.algorithm, d.bit_length))
+        .map(|d| {
+            format_algo(
+                &d.algorithm,
+                d.bit_length,
+                key_info.primary_algorithm_detail,
+            )
+        })
         .unwrap_or_default();
 
     let mut primary_caps = Vec::new();
@@ -100,7 +106,7 @@ pub fn format_key_info(key_data: &[u8], key_info: &KeyInfo) -> String {
         out.push_str("     Subkeys:\n");
         for sk in &key_info.subkeys {
             let revoked = if sk.is_revoked { " [REVOKED]" } else { "" };
-            let algo = format_algo(&sk.algorithm, sk.bit_length);
+            let algo = format_algo(&sk.algorithm, sk.bit_length, sk.algorithm_detail);
             out.push_str(&format!(
                 "       {}  {}  [{}]{}\n",
                 sk.fingerprint, algo, sk.key_type, revoked
@@ -151,8 +157,12 @@ pub fn append_card_links(body: &mut String, assocs: &[StoredCardKey]) {
 #[cfg(not(any(feature = "card", feature = "card-mobile")))]
 pub fn append_card_links(_body: &mut String, _assocs: &[StoredCardKey]) {}
 
-fn format_algo(algorithm: &str, bit_length: usize) -> String {
-    if bit_length > 0 {
+fn format_algo(algorithm: &str, bit_length: usize, detail: crate::KeyAlgorithm) -> String {
+    // PQC names already include the parameter set. Appending the encoded
+    // public key size would turn e.g. X25519 into X255199728.
+    if crate::key::is_pqc_algorithm(detail) {
+        detail.to_string()
+    } else if bit_length > 0 {
         format!("{}{}", algorithm, bit_length)
     } else {
         algorithm.to_string()

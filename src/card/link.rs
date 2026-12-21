@@ -208,6 +208,7 @@ pub fn link(
     slot: &str,
     slot_fingerprint: &str,
 ) -> Result<()> {
+    super::ensure_card_supported(&store.get_key_info(key_fingerprint)?)?;
     store
         .save_card_key(
             key_fingerprint,
@@ -269,9 +270,10 @@ pub fn auto_detect(store: &KeyStore) -> Result<Vec<CardKeyDetection>> {
         return Ok(Vec::new());
     }
 
-    let certs = store
+    let mut certs = store
         .list_keys()
         .map_err(|e| Error::KeyStore(format!("list_keys: {e}")))?;
+    certs.retain(|info| super::ensure_card_supported(info).is_ok());
     if certs.is_empty() {
         return Ok(Vec::new());
     }

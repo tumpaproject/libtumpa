@@ -65,6 +65,31 @@ store::ensure_key_usable_for_signing(&info)?;
 See the crate-level rustdoc for the full secret-handling contract and
 the `sign::sign_detached` card-first / software-fallback closure API.
 
+## Post-quantum software keys
+
+Set `cipher_suite: libtumpa::CipherSuite::MlDsa65Ed25519` in the example
+above to generate a V6 certificate. All six suites in
+`libtumpa::key::PQC_V6_SUITES` are available even with
+`default-features = false`. Classical suites still generate V4 keys.
+
+| CipherSuite | Signing and authentication | Encryption |
+| --- | --- | --- |
+| `MlDsa65Ed25519` | ML-DSA-65 + Ed25519 | ML-KEM-768 + X25519 |
+| `MlDsa87Ed448` | ML-DSA-87 + Ed448 | ML-KEM-1024 + X448 |
+| `SlhDsaShake128s` | SLH-DSA-SHAKE-128s | ML-KEM-768 + X25519 |
+| `SlhDsaShake128f` | SLH-DSA-SHAKE-128f | ML-KEM-768 + X25519 |
+| `SlhDsaShake256s` | SLH-DSA-SHAKE-256s | ML-KEM-1024 + X448 |
+| `Ed25519MlKem768` | Ed25519 (classical) | ML-KEM-768 + X25519 |
+
+`Ed25519MlKem768` requires an encryption subkey. Keep V4 and V6
+recipients in separate messages. Use full 64-digit V6 fingerprints for
+primary keys and subkeys.
+
+Certificates containing any of these post-quantum algorithms are
+software-only, including those with a classical Ed25519 primary key.
+Card discovery skips them. Explicit smartcard operations reject them
+before PIN use or card reset.
+
 ## License
 
 GPL-3.0-or-later.

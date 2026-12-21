@@ -224,9 +224,9 @@ pub fn open_keystore(path: Option<&Path>) -> Result<KeyStore> {
 /// to key data + info.
 ///
 /// Accepts:
-/// - 40-char primary fingerprint (optionally `0x`-prefixed)
+/// - V4 (40 hex digits) or V6 (64 hex digits) primary or subkey fingerprint
+///   (optionally `0x`-prefixed)
 /// - 16-char key ID (optionally `0x`-prefixed)
-/// - 40-char subkey fingerprint (optionally `0x`-prefixed)
 /// - exact email (case-insensitive) — anything containing `@`
 ///
 /// The wecanencrypt keystore stores fingerprints and key IDs in
@@ -252,21 +252,18 @@ pub fn resolve_signer(store: &KeyStore, id: &str) -> Result<(Vec<u8>, KeyInfo)> 
 fn resolve_by_key_material_id(store: &KeyStore, id: &str) -> Result<(Vec<u8>, KeyInfo)> {
     let id_upper = id.to_uppercase();
 
-    if id.len() == 40 {
+    if matches!(id.len(), 40 | 64) {
         if let Ok((data, info)) = store.get_key(&id_upper) {
+            return Ok((data, info));
+        }
+        if let Ok(Some(data)) = store.find_by_subkey_fingerprint(&id_upper) {
+            let info = wecanencrypt::parse_key_bytes(&data, true)?;
             return Ok((data, info));
         }
     }
 
     if id.len() == 16 {
         if let Ok(Some(data)) = store.find_by_key_id(&id_upper) {
-            let info = wecanencrypt::parse_key_bytes(&data, true)?;
-            return Ok((data, info));
-        }
-    }
-
-    if id.len() == 40 {
-        if let Ok(Some(data)) = store.find_by_subkey_fingerprint(&id_upper) {
             let info = wecanencrypt::parse_key_bytes(&data, true)?;
             return Ok((data, info));
         }
