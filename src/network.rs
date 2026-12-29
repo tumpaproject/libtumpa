@@ -46,6 +46,29 @@ struct VksUploadResponse {
     token: String,
 }
 
+async fn post_vks(
+    url: &str,
+    body: serde_json::Value,
+    operation: &str,
+) -> Result<reqwest::Response> {
+    let resp = http_client()?
+        .post(url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| Error::Network(format!("{operation}: {e}")))?;
+    check_response(resp).await
+}
+
+async fn check_response(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(Error::Network(format!("{status}: {text}")));
+    }
+    Ok(resp)
+}
+
 /// Upload the ASCII-armored public key for `fingerprint` to keys.openpgp.org.
 ///
 /// After the upload, each email address needs to be verified via the token
@@ -58,9 +81,7 @@ struct VksUploadResponse {
 /// worker pool — use [`vks_upload_armored`] instead: export the armored
 /// key under the keystore lock, drop the lock, and pass the string here.
 pub async fn vks_upload(store: &KeyStore, fingerprint: &str) -> Result<VksUploadResult> {
-    let armored = store
-        .export_key_armored(fingerprint)
-        .map_err(|e| Error::KeyStore(format!("export_key_armored: {e}")))?;
+    let armored = crate::key::export_public_armored(store, fingerprint)?;
     vks_upload_armored(&armored).await
 }
 
@@ -72,21 +93,8 @@ pub async fn vks_upload(store: &KeyStore, fingerprint: &str) -> Result<VksUpload
 /// which avoids keeping a `&KeyStore` (and therefore a rusqlite handle)
 /// alive across the async HTTP round-trip.
 pub async fn vks_upload_armored(armored: &str) -> Result<VksUploadResult> {
-    let client = http_client()?;
     let body = serde_json::json!({ "keytext": armored });
-
-    let resp = client
-        .post(VKS_UPLOAD_URL)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| Error::Network(format!("upload: {e}")))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Error::Network(format!("{status}: {text}")));
-    }
+    let resp = post_vks(VKS_UPLOAD_URL, body, "upload").await?;
 
     let vks: VksUploadResponse = resp
         .json()
@@ -107,25 +115,12 @@ pub async fn vks_upload_armored(armored: &str) -> Result<VksUploadResult> {
 /// Request that keys.openpgp.org send a verification email for `email`,
 /// authorized by the `token` returned from [`vks_upload`].
 pub async fn request_verification(token: &str, email: &str) -> Result<()> {
-    let client = http_client()?;
     let body = serde_json::json!({
         "token": token,
         "addresses": [email],
     });
 
-    let resp = client
-        .post(VKS_REQUEST_VERIFY_URL)
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| Error::Network(format!("request-verify: {e}")))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(Error::Network(format!("{status}: {text}")));
-    }
-
+    post_vks(VKS_REQUEST_VERIFY_URL, body, "request-verify").await?;
     Ok(())
 }
 
@@ -141,4 +136,31 @@ pub fn wkd_fetch_and_import(store: &KeyStore, email: &str) -> Result<String> {
         .import_key(&data)
         .map_err(|e| Error::KeyStore(format!("import_key: {e}")))?;
     Ok(fp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vks_response_preserves_success_body_and_reports_error_details() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let success = http::Response::builder()
+                .status(201)
+                .body("uploaded")
+                .unwrap();
+            let response = check_response(success.into()).await.unwrap();
+            assert_eq!(response.text().await.unwrap(), "uploaded");
+
+            let failure = http::Response::builder()
+                .status(400)
+                .body("invalid key")
+                .unwrap();
+            let err = check_response(failure.into()).await.unwrap_err();
+            assert!(matches!(err, Error::Network(msg) if msg == "400 Bad Request: invalid key"));
+        });
+    }
 }

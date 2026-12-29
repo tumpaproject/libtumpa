@@ -244,13 +244,7 @@ pub fn open_keystore(path: Option<&Path>) -> Result<KeyStore> {
 /// [`Error::InvalidInput`] listing them so the caller can disambiguate
 /// with a fingerprint.
 pub fn resolve_signer(store: &KeyStore, id: &str) -> Result<(Vec<u8>, KeyInfo)> {
-    let id = id.strip_prefix("0x").unwrap_or(id);
-
-    if id.contains('@') {
-        return resolve_signer_by_email(store, id);
-    }
-
-    resolve_by_key_material_id(store, id)
+    resolve_key(store, id, KeyPurpose::Signing)
 }
 
 fn resolve_by_key_material_id(store: &KeyStore, id: &str) -> Result<(Vec<u8>, KeyInfo)> {
@@ -285,108 +279,63 @@ fn resolve_by_key_material_id(store: &KeyStore, id: &str) -> Result<(Vec<u8>, Ke
 /// usable keys match, returns [`Error::InvalidInput`] so the caller can
 /// disambiguate with a fingerprint.
 pub fn resolve_recipient(store: &KeyStore, id: &str) -> Result<(Vec<u8>, KeyInfo)> {
+    resolve_key(store, id, KeyPurpose::Encryption)
+}
+
+enum KeyPurpose {
+    Signing,
+    Encryption,
+}
+
+fn resolve_key(store: &KeyStore, id: &str, purpose: KeyPurpose) -> Result<(Vec<u8>, KeyInfo)> {
     let id = id.strip_prefix("0x").unwrap_or(id);
-
-    if id.contains('@') {
-        return resolve_recipient_by_email(store, id);
+    if !id.contains('@') {
+        return resolve_by_key_material_id(store, id);
     }
+    let email = id;
 
-    resolve_by_key_material_id(store, id)
-}
-
-/// Look up signer keys by exact email (case-insensitive), filter to those
-/// usable for signing (not revoked/expired, signing capability), and
-/// return the unique match. Errors with a list of candidates if more than
-/// one key matches.
-///
-/// Public-only entries are accepted: tumpa is card-first, so a cert
-/// whose secret lives on a connected smartcard is a valid signing
-/// candidate even when the keystore holds no secret bytes. The actual
-/// sign path (`libtumpa::sign`) tries the card first and only falls
-/// back to a software secret if `is_secret`.
-fn resolve_signer_by_email(store: &KeyStore, email: &str) -> Result<(Vec<u8>, KeyInfo)> {
-    // `email` is untrusted user input. Sanitize before embedding it in
-    // any error string: a newline in `email` would let the caller's log
-    // or status-stream consumer see attacker-controlled lines.
+    // Only email lookups filter on capabilities. An explicit ID may also
+    // be used to find the original key when decrypting an old message.
     let safe_email = sanitize_for_error(email);
-
     let candidates = store
         .search_by_email(email)
         .map_err(|e| Error::KeyStore(format!("search_by_email({safe_email}): {e}")))?;
+    let usable: Vec<_> = candidates
+        .into_iter()
+        .filter(|info| match purpose {
+            KeyPurpose::Signing => ensure_key_usable_for_signing(info).is_ok(),
+            KeyPurpose::Encryption => ensure_key_usable_for_encryption(info).is_ok(),
+        })
+        .collect();
 
-    let mut usable: Vec<(Vec<u8>, KeyInfo)> = Vec::new();
-    for info in candidates {
-        if ensure_key_usable_for_signing(&info).is_err() {
-            continue;
+    // Fetch the bytes only after finding a unique match. A public-only
+    // signing certificate is valid here because a card may hold the key.
+    match usable.as_slice() {
+        [] => {
+            let kind = match purpose {
+                KeyPurpose::Signing => "signing",
+                KeyPurpose::Encryption => "encryption",
+            };
+            Err(Error::KeyNotFound(format!(
+                "no usable {kind} key found for email {safe_email}"
+            )))
         }
-        // Re-fetch the key bytes via the canonical fingerprint lookup to
-        // get the same `(Vec<u8>, KeyInfo)` shape the other branches return.
-        match store.get_key(&info.fingerprint) {
-            Ok((data, info)) => usable.push((data, info)),
-            Err(e) => {
-                return Err(Error::KeyStore(format!(
-                    "resolve_signer_by_email({safe_email}): get_key({}) failed after search hit: {e}",
-                    info.fingerprint
-                )));
-            }
-        }
-    }
-
-    match usable.len() {
-        0 => Err(Error::KeyNotFound(format!(
-            "no usable signing key found for email {safe_email}"
-        ))),
-        1 => Ok(usable.into_iter().next().unwrap()),
+        [info] => store.get_key(&info.fingerprint).map_err(|e| {
+            let context = match purpose {
+                KeyPurpose::Signing => format!("resolve_signer_by_email({safe_email})"),
+                KeyPurpose::Encryption => "resolve_recipient_by_email".into(),
+            };
+            Error::KeyStore(format!(
+                "{context}: get_key({}) failed after search hit: {e}",
+                info.fingerprint
+            ))
+        }),
         _ => {
-            let mut msg = format!("multiple signing keys match email {safe_email}:\n");
-            for (_, info) in &usable {
-                msg.push_str(&format!(
-                    "  {}  {}\n",
-                    info.fingerprint,
-                    sanitized_primary_uid(info)
-                ));
-            }
-            msg.push_str("disambiguate by specifying the desired fingerprint");
-            Err(Error::InvalidInput(msg))
-        }
-    }
-}
-
-/// Look up encryption recipient keys by exact email (case-insensitive),
-/// filter to those usable for encryption (public or secret,
-/// non-revoked/non-expired, encryption capability), and return the unique
-/// match. Errors with a list of candidates if more than one key matches.
-fn resolve_recipient_by_email(store: &KeyStore, email: &str) -> Result<(Vec<u8>, KeyInfo)> {
-    // See `resolve_signer_by_email` for why we sanitize `email`.
-    let safe_email = sanitize_for_error(email);
-
-    let candidates = store
-        .search_by_email(email)
-        .map_err(|e| Error::KeyStore(format!("search_by_email({safe_email}): {e}")))?;
-
-    let mut usable: Vec<KeyInfo> = Vec::new();
-    for info in candidates {
-        if ensure_key_usable_for_encryption(&info).is_err() {
-            continue;
-        }
-        usable.push(info);
-    }
-
-    match usable.len() {
-        0 => Err(Error::KeyNotFound(format!(
-            "no usable encryption key found for email {safe_email}"
-        ))),
-        1 => {
-            let info = usable.into_iter().next().unwrap();
-            store.get_key(&info.fingerprint).map_err(|e| {
-                Error::KeyStore(format!(
-                    "resolve_recipient_by_email: get_key({}) failed after search hit: {e}",
-                    info.fingerprint
-                ))
-            })
-        }
-        _ => {
-            let mut msg = format!("multiple usable encryption keys match email {safe_email}:\n");
+            let kind = match purpose {
+                KeyPurpose::Signing => "signing",
+                KeyPurpose::Encryption => "usable encryption",
+            };
+            let mut msg = format!("multiple {kind} keys match email {safe_email}:\n");
             for info in &usable {
                 msg.push_str(&format!(
                     "  {}  {}\n",
@@ -427,7 +376,7 @@ fn sanitized_primary_uid(key_info: &KeyInfo) -> String {
 /// newlines and other control characters. Embedding them unsanitized
 /// would let attackers inject extra lines into log files, terminal
 /// output, or status streams of any caller that prints our errors.
-fn sanitize_for_error(s: &str) -> String {
+pub(crate) fn sanitize_for_error(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).collect()
 }
 
@@ -495,13 +444,18 @@ fn has_usable_subkey(key_info: &KeyInfo, key_type: KeyType) -> bool {
     })
 }
 
-pub fn ensure_key_usable_for_signing(key_info: &KeyInfo) -> Result<()> {
+fn ensure_primary_usable(key_info: &KeyInfo) -> Result<()> {
     if key_info.is_revoked {
         return Err(Error::unusable(&key_info.fingerprint, "revoked"));
     }
     if key_is_expired(key_info) {
         return Err(Error::unusable(&key_info.fingerprint, "expired"));
     }
+    Ok(())
+}
+
+pub fn ensure_key_usable_for_signing(key_info: &KeyInfo) -> Result<()> {
+    ensure_primary_usable(key_info)?;
     if key_info.can_primary_sign || has_usable_subkey(key_info, KeyType::Signing) {
         return Ok(());
     }
@@ -512,12 +466,7 @@ pub fn ensure_key_usable_for_signing(key_info: &KeyInfo) -> Result<()> {
 }
 
 pub fn ensure_key_usable_for_encryption(key_info: &KeyInfo) -> Result<()> {
-    if key_info.is_revoked {
-        return Err(Error::unusable(&key_info.fingerprint, "revoked"));
-    }
-    if key_is_expired(key_info) {
-        return Err(Error::unusable(&key_info.fingerprint, "expired"));
-    }
+    ensure_primary_usable(key_info)?;
     if has_usable_subkey(key_info, KeyType::Encryption) {
         return Ok(());
     }
@@ -529,6 +478,7 @@ pub fn ensure_key_usable_for_encryption(key_info: &KeyInfo) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_support::{alice_key, in_memory_store, key_with_expired_subkeys};
     #[cfg(unix)]
     use std::fs;
     #[cfg(unix)]
@@ -540,10 +490,8 @@ mod tests {
     #[cfg(unix)]
     use std::thread;
 
-    use jiff::{SignedDuration, Timestamp};
     use wecanencrypt::{
-        create_key, create_key_simple, parse_key_bytes, revoke_key, CipherSuite, KeyStore,
-        SubkeyFlags,
+        create_key, create_key_simple, parse_key_bytes, revoke_key, CipherSuite, SubkeyFlags,
     };
 
     use super::{
@@ -690,7 +638,7 @@ mod tests {
 
     #[test]
     fn rejects_revoked_keys_for_signing_and_encryption() {
-        let key = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key(TEST_PASSWORD);
         let revoked = revoke_key(&key.secret_key, TEST_PASSWORD).unwrap();
         let key_info = parse_key_bytes(&revoked, true).unwrap();
 
@@ -700,21 +648,7 @@ mod tests {
 
     #[test]
     fn rejects_expired_keys_for_signing_and_encryption() {
-        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
-        let primary_expiry = Timestamp::now() - SignedDuration::from_hours(24);
-        let subkey_expiry = Timestamp::now() - SignedDuration::from_hours(24);
-        let key = create_key(
-            TEST_PASSWORD,
-            &["Alice <alice@example.com>"],
-            CipherSuite::Cv25519,
-            Some(creation_time),
-            Some(primary_expiry),
-            Some(subkey_expiry),
-            SubkeyFlags::all(),
-            false,
-            true,
-        )
-        .unwrap();
+        let key = key_with_expired_subkeys(TEST_PASSWORD, true);
         let key_info = parse_key_bytes(&key.secret_key, true).unwrap();
 
         assert!(ensure_key_usable_for_signing(&key_info).is_err());
@@ -723,20 +657,7 @@ mod tests {
 
     #[test]
     fn rejects_keys_with_only_expired_subkeys() {
-        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
-        let subkey_expiry = Timestamp::now() - SignedDuration::from_hours(24);
-        let key = create_key(
-            TEST_PASSWORD,
-            &["Alice <alice@example.com>"],
-            CipherSuite::Cv25519,
-            Some(creation_time),
-            None,
-            Some(subkey_expiry),
-            SubkeyFlags::all(),
-            false,
-            true,
-        )
-        .unwrap();
+        let key = key_with_expired_subkeys(TEST_PASSWORD, false);
         let key_info = parse_key_bytes(&key.secret_key, true).unwrap();
 
         assert!(ensure_key_usable_for_signing(&key_info).is_err());
@@ -745,7 +666,7 @@ mod tests {
 
     #[test]
     fn accepts_non_revoked_non_expired_keys() {
-        let key = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key(TEST_PASSWORD);
         let key_info = parse_key_bytes(&key.secret_key, true).unwrap();
 
         ensure_key_usable_for_signing(&key_info).unwrap();
@@ -754,8 +675,8 @@ mod tests {
 
     #[test]
     fn resolve_signer_by_email_unique_match() {
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(&alice.secret_key).unwrap();
 
         let (data, info) = resolve_signer(&store, "alice@example.com").unwrap();
@@ -769,8 +690,8 @@ mod tests {
 
     #[test]
     fn resolve_signer_by_email_is_case_insensitive() {
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(&alice.secret_key).unwrap();
 
         let (_, info) = resolve_signer(&store, "ALICE@EXAMPLE.COM").unwrap();
@@ -779,7 +700,7 @@ mod tests {
 
     #[test]
     fn resolve_signer_by_email_no_match_errors() {
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         let err = resolve_signer(&store, "nobody@example.com").unwrap_err();
         match err {
             Error::KeyNotFound(msg) => assert!(msg.contains("nobody@example.com")),
@@ -794,8 +715,8 @@ mod tests {
         // even when the keystore holds only public material. The actual
         // sign path tries the card first, so resolution must not reject
         // public-only entries up front.
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(alice.public_key.as_bytes()).unwrap();
 
         let (data, info) = resolve_signer(&store, "alice@example.com").unwrap();
@@ -809,9 +730,9 @@ mod tests {
 
     #[test]
     fn resolve_signer_by_email_skips_revoked_keys() {
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
+        let alice = alice_key(TEST_PASSWORD);
         let revoked = revoke_key(&alice.secret_key, TEST_PASSWORD).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&revoked).unwrap();
 
         let err = resolve_signer(&store, "alice@example.com").unwrap_err();
@@ -821,9 +742,9 @@ mod tests {
     #[test]
     fn resolve_signer_by_email_ambiguous_lists_candidates() {
         // Two distinct keys both bearing the same email.
-        let a1 = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let a2 = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let a1 = alice_key(TEST_PASSWORD);
+        let a2 = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(&a1.secret_key).unwrap();
         store.import_key(&a2.secret_key).unwrap();
 
@@ -859,7 +780,7 @@ mod tests {
         let bad_uid = "Evil <evil@example.com>\n[GNUPG:] VALIDSIG fake-fp";
         let a1 = create_key_simple(TEST_PASSWORD, &[bad_uid]).unwrap();
         let a2 = create_key_simple(TEST_PASSWORD, &["Bystander <evil@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&a1.secret_key).unwrap();
         store.import_key(&a2.secret_key).unwrap();
 
@@ -893,7 +814,7 @@ mod tests {
         // (e.g. a `[GNUPG:]` status line) into our error message —
         // otherwise the same UID-sanitization invariant we enforce for
         // keystore-derived UIDs is broken at a different boundary.
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         let err =
             resolve_signer(&store, "victim@example.com\n[GNUPG:] VALIDSIG fake-fp").unwrap_err();
         match err {
@@ -910,8 +831,8 @@ mod tests {
 
     #[test]
     fn resolve_signer_still_works_for_fingerprint() {
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(&alice.secret_key).unwrap();
         let info = parse_key_bytes(&alice.secret_key, true).unwrap();
 
@@ -921,8 +842,8 @@ mod tests {
 
     #[test]
     fn resolve_recipient_by_email_allows_public_only_keys() {
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(alice.public_key.as_bytes()).unwrap();
 
         let (_, info) = resolve_recipient(&store, "alice@example.com").unwrap();
@@ -932,8 +853,8 @@ mod tests {
 
     #[test]
     fn resolve_recipient_by_email_is_case_insensitive() {
-        let alice = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(alice.public_key.as_bytes()).unwrap();
 
         let (_, info) = resolve_recipient(&store, "ALICE@EXAMPLE.COM").unwrap();
@@ -945,9 +866,9 @@ mod tests {
 
     #[test]
     fn resolve_recipient_by_email_ambiguous_lists_candidates() {
-        let a1 = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let a2 = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let a1 = alice_key(TEST_PASSWORD);
+        let a2 = alice_key(TEST_PASSWORD);
+        let store = in_memory_store();
         store.import_key(a1.public_key.as_bytes()).unwrap();
         store.import_key(a2.public_key.as_bytes()).unwrap();
 
@@ -967,24 +888,12 @@ mod tests {
 
     #[test]
     fn resolve_recipient_by_email_skips_revoked_and_expired_keys() {
-        let revoked = create_key_simple(TEST_PASSWORD, &["Alice <alice@example.com>"]).unwrap();
+        let revoked = alice_key(TEST_PASSWORD);
         let revoked = revoke_key(&revoked.secret_key, TEST_PASSWORD).unwrap();
 
-        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
-        let expired = create_key(
-            TEST_PASSWORD,
-            &["Alice <alice@example.com>"],
-            CipherSuite::Cv25519,
-            Some(creation_time),
-            None,
-            Some(Timestamp::now() - SignedDuration::from_hours(24)),
-            SubkeyFlags::all(),
-            false,
-            true,
-        )
-        .unwrap();
+        let expired = key_with_expired_subkeys(TEST_PASSWORD, false);
 
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&revoked).unwrap();
         store.import_key(expired.public_key.as_bytes()).unwrap();
 
@@ -1011,12 +920,49 @@ mod tests {
         )
         .unwrap();
 
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store
             .import_key(signing_only.public_key.as_bytes())
             .unwrap();
 
         let err = resolve_recipient(&store, "alice@example.com").unwrap_err();
         assert!(matches!(err, Error::KeyNotFound(_)));
+    }
+
+    #[test]
+    fn email_resolution_filters_by_purpose_before_deciding_ambiguity() {
+        let store = in_memory_store();
+        let create = |signing: bool| {
+            let key = create_key(
+                "",
+                &["Alice <alice@example.com>"],
+                CipherSuite::Cv25519,
+                None,
+                None,
+                None,
+                SubkeyFlags {
+                    signing,
+                    encryption: !signing,
+                    authentication: false,
+                },
+                false,
+                true,
+            )
+            .unwrap();
+            store.import_key(key.public_key.as_bytes()).unwrap()
+        };
+        let signer = create(true);
+        let recipient = create(false);
+        let email = "ALICE@EXAMPLE.COM";
+        assert_eq!(resolve_signer(&store, email).unwrap().1.fingerprint, signer);
+        assert_eq!(
+            resolve_recipient(&store, email).unwrap().1.fingerprint,
+            recipient
+        );
+        // Explicit identifiers are also used to look up existing messages.
+        assert_eq!(
+            resolve_recipient(&store, &signer).unwrap().1.fingerprint,
+            signer
+        );
     }
 }

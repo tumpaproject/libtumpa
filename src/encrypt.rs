@@ -5,12 +5,20 @@ use wecanencrypt::KeyStore;
 use crate::error::{Error, Result};
 use crate::store;
 
-/// Guard for the `*_with_hidden` entry points: at least one recipient
-/// must be supplied across the visible and hidden lists. Wecanencrypt
-/// rejects empty-empty too, but failing fast at the libtumpa boundary
-/// gives a clearer error message than the wrapped wecanencrypt error
-/// the caller would otherwise see, and matches the doc-comment contract.
-fn ensure_at_least_one_recipient(visible: &[&str], hidden: &[&str]) -> Result<()> {
+struct RecipientKeys(Vec<Vec<u8>>);
+
+impl RecipientKeys {
+    fn as_slices(&self) -> Vec<&[u8]> {
+        self.0.iter().map(Vec::as_slice).collect()
+    }
+}
+
+// Keep the two groups separate even if every recipient is hidden.
+fn resolve_mixed_recipients(
+    store: &KeyStore,
+    visible: &[&str],
+    hidden: &[&str],
+) -> Result<(RecipientKeys, RecipientKeys)> {
     if visible.is_empty() && hidden.is_empty() {
         return Err(Error::InvalidInput(
             "at least one recipient must be supplied across \
@@ -18,20 +26,23 @@ fn ensure_at_least_one_recipient(visible: &[&str], hidden: &[&str]) -> Result<()
                 .to_string(),
         ));
     }
-    Ok(())
+    Ok((
+        resolve_recipient_keys(store, visible)?,
+        resolve_recipient_keys(store, hidden)?,
+    ))
 }
 
 /// Resolve recipient IDs to their public-key bytes, validating each with
 /// [`store::ensure_key_usable_for_encryption`]. Shared by the software and
 /// card sign+encrypt entry points so the validation rules stay in one place.
-fn resolve_recipient_keys(store: &KeyStore, recipients: &[&str]) -> Result<Vec<Vec<u8>>> {
+fn resolve_recipient_keys(store: &KeyStore, recipients: &[&str]) -> Result<RecipientKeys> {
     let mut key_data_list: Vec<Vec<u8>> = Vec::with_capacity(recipients.len());
     for id in recipients {
         let (data, info) = store::resolve_recipient(store, id)?;
         store::ensure_key_usable_for_encryption(&info)?;
         key_data_list.push(data);
     }
-    Ok(key_data_list)
+    Ok(RecipientKeys(key_data_list))
 }
 
 /// Encrypt `plaintext` to one or more recipients, resolving each via the
@@ -47,10 +58,9 @@ pub fn encrypt_to_recipients(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    let key_data_list = resolve_recipient_keys(store, recipients)?;
-    let key_refs: Vec<&[u8]> = key_data_list.iter().map(|d| d.as_slice()).collect();
+    let keys = resolve_recipient_keys(store, recipients)?;
 
-    wecanencrypt::encrypt_bytes_to_multiple(&key_refs, plaintext, armor)
+    wecanencrypt::encrypt_bytes_to_multiple(&keys.as_slices(), plaintext, armor)
         .map_err(|e| Error::Encrypt(format!("encrypt_bytes_to_multiple: {e}")))
 }
 
@@ -69,13 +79,12 @@ pub fn sign_and_encrypt_to_recipients(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    let key_data_list = resolve_recipient_keys(store, recipients)?;
-    let key_refs: Vec<&[u8]> = key_data_list.iter().map(|d| d.as_slice()).collect();
+    let keys = resolve_recipient_keys(store, recipients)?;
 
     wecanencrypt::sign_and_encrypt_to_multiple(
         signer_key_data,
         passphrase.as_str(),
-        &key_refs,
+        &keys.as_slices(),
         plaintext,
         armor,
     )
@@ -106,17 +115,13 @@ pub fn sign_and_encrypt_to_recipients_with_hidden(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    ensure_at_least_one_recipient(visible_recipients, hidden_recipients)?;
-    let visible_data = resolve_recipient_keys(store, visible_recipients)?;
-    let hidden_data = resolve_recipient_keys(store, hidden_recipients)?;
-    let visible_refs: Vec<&[u8]> = visible_data.iter().map(|d| d.as_slice()).collect();
-    let hidden_refs: Vec<&[u8]> = hidden_data.iter().map(|d| d.as_slice()).collect();
+    let (visible, hidden) = resolve_mixed_recipients(store, visible_recipients, hidden_recipients)?;
 
     wecanencrypt::sign_and_encrypt_to_multiple_with_hidden(
         signer_key_data,
         passphrase.as_str(),
-        &visible_refs,
-        &hidden_refs,
+        &visible.as_slices(),
+        &hidden.as_slices(),
         plaintext,
         armor,
     )
@@ -132,15 +137,11 @@ pub fn encrypt_to_recipients_with_hidden(
     plaintext: &[u8],
     armor: bool,
 ) -> Result<Vec<u8>> {
-    ensure_at_least_one_recipient(visible_recipients, hidden_recipients)?;
-    let visible_data = resolve_recipient_keys(store, visible_recipients)?;
-    let hidden_data = resolve_recipient_keys(store, hidden_recipients)?;
-    let visible_refs: Vec<&[u8]> = visible_data.iter().map(|d| d.as_slice()).collect();
-    let hidden_refs: Vec<&[u8]> = hidden_data.iter().map(|d| d.as_slice()).collect();
+    let (visible, hidden) = resolve_mixed_recipients(store, visible_recipients, hidden_recipients)?;
 
     wecanencrypt::encrypt_bytes_to_multiple_with_hidden(
-        &visible_refs,
-        &hidden_refs,
+        &visible.as_slices(),
+        &hidden.as_slices(),
         plaintext,
         armor,
     )
@@ -175,14 +176,13 @@ mod card_encryption {
         armor: bool,
     ) -> Result<Vec<u8>> {
         crate::card::check_card_key(signer_public_key)?;
-        let key_data_list = resolve_recipient_keys(store, recipients)?;
-        let key_refs: Vec<&[u8]> = key_data_list.iter().map(|d| d.as_slice()).collect();
+        let keys = resolve_recipient_keys(store, recipients)?;
 
         wecanencrypt::card::sign_and_encrypt_to_multiple_on_card(
             signer_public_key,
             pin.as_slice(),
             ident,
-            &key_refs,
+            &keys.as_slices(),
             plaintext,
             armor,
         )
@@ -213,18 +213,15 @@ mod card_encryption {
         armor: bool,
     ) -> Result<Vec<u8>> {
         crate::card::check_card_key(signer_public_key)?;
-        ensure_at_least_one_recipient(visible_recipients, hidden_recipients)?;
-        let visible_data = resolve_recipient_keys(store, visible_recipients)?;
-        let hidden_data = resolve_recipient_keys(store, hidden_recipients)?;
-        let visible_refs: Vec<&[u8]> = visible_data.iter().map(|d| d.as_slice()).collect();
-        let hidden_refs: Vec<&[u8]> = hidden_data.iter().map(|d| d.as_slice()).collect();
+        let (visible, hidden) =
+            resolve_mixed_recipients(store, visible_recipients, hidden_recipients)?;
 
         wecanencrypt::card::sign_and_encrypt_to_multiple_on_card_with_hidden(
             signer_public_key,
             pin.as_slice(),
             ident,
-            &visible_refs,
-            &hidden_refs,
+            &visible.as_slices(),
+            &hidden.as_slices(),
             plaintext,
             armor,
         )
@@ -245,16 +242,13 @@ pub use card_encryption::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wecanencrypt::{create_key_simple, KeyStore};
-
-    fn pw(s: &str) -> crate::Passphrase {
-        crate::Passphrase::new(s.to_string())
-    }
+    use crate::test_support::{alice_and_bob, alice_key, bob_inbox, in_memory_store, pw};
+    use wecanencrypt::create_key_simple;
 
     #[test]
     fn encrypt_decrypt_roundtrip() {
-        let alice = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key("pw");
+        let store = in_memory_store();
         let fp = store.import_key(&alice.secret_key).unwrap();
 
         let ct = encrypt_to_recipients(&store, &[&fp], b"hello", true).unwrap();
@@ -264,7 +258,7 @@ mod tests {
 
     #[test]
     fn encrypt_rejects_unknown_recipient() {
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         let err = encrypt_to_recipients(
             &store,
             &["0000000000000000000000000000000000000000"],
@@ -277,8 +271,8 @@ mod tests {
 
     #[test]
     fn encrypt_by_email_allows_public_only_recipient() {
-        let alice = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key("pw");
+        let store = in_memory_store();
         store.import_key(alice.public_key.as_bytes()).unwrap();
 
         let ct = encrypt_to_recipients(&store, &["alice@example.com"], b"hello", true).unwrap();
@@ -294,10 +288,9 @@ mod tests {
     /// who the Bcc recipient was.
     #[test]
     fn sign_and_encrypt_with_hidden_routes_bcc_through_wildcard_pkesk() {
-        let alice = create_key_simple("alice-pw", &["Alice <alice@example.com>"]).unwrap();
-        let bob = create_key_simple("bob-pw", &["Bob <bob@example.com>"]).unwrap();
+        let (alice, bob) = alice_and_bob();
         let carol = create_key_simple("carol-pw", &["Carol <carol@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(alice.public_key.as_bytes()).unwrap();
         store.import_key(bob.public_key.as_bytes()).unwrap();
         store.import_key(carol.public_key.as_bytes()).unwrap();
@@ -345,8 +338,8 @@ mod tests {
     /// message that's harder for callers to match against.
     #[test]
     fn with_hidden_rejects_empty_empty() {
-        let alice = create_key_simple("alice-pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key("alice-pw");
+        let store = in_memory_store();
         store.import_key(alice.public_key.as_bytes()).unwrap();
 
         let err = sign_and_encrypt_to_recipients_with_hidden(
@@ -376,14 +369,8 @@ mod tests {
     /// inner signature carries the signer's fingerprint.
     #[test]
     fn sign_and_encrypt_software_roundtrip() {
-        let alice = create_key_simple("alice-pw", &["Alice <alice@example.com>"]).unwrap();
-        let bob = create_key_simple("bob-pw", &["Bob <bob@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        // Bob is the recipient (his secret key is in the store so we can
-        // decrypt below); Alice's public key is in the store so the
-        // recipient classifier works on the encrypted-to side.
-        store.import_key(&bob.secret_key).unwrap();
-        store.import_key(alice.public_key.as_bytes()).unwrap();
+        let (alice, bob) = alice_and_bob();
+        let store = bob_inbox(&alice, &bob);
 
         let ct = sign_and_encrypt_to_recipients(
             &store,
@@ -412,5 +399,31 @@ mod tests {
             }
             other => panic!("expected Good, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn hidden_only_encryption_checks_recipients_and_uses_wildcard() {
+        let store = in_memory_store();
+        let alice = alice_key("pw");
+        let fp = store.import_key(alice.public_key.as_bytes()).unwrap();
+        let ciphertext =
+            encrypt_to_recipients_with_hidden(&store, &[], &[&fp], b"private", true).unwrap();
+        assert_eq!(
+            crate::decrypt::recipients_of(&ciphertext).unwrap(),
+            ["0000000000000000"]
+        );
+        assert_eq!(
+            wecanencrypt::decrypt_bytes(&alice.secret_key, &ciphertext, "pw").unwrap(),
+            b"private"
+        );
+        let err = encrypt_to_recipients_with_hidden(
+            &store,
+            &[&fp],
+            &["unknown@example.com"],
+            b"private",
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(err, Error::KeyNotFound(_)));
     }
 }

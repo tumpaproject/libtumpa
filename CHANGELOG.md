@@ -7,6 +7,12 @@
 - Upgrade wecanencrypt from 0.19.1 to 0.20.0. Opening an existing keystore
   automatically migrates it to schema v10, rebuilding the subkey index and
   refreshing cached user IDs, expiry dates and revocation status.
+- Resolve signer and recipient email addresses using the same selection
+  rules for ambiguous matches. Fetch key bytes only after finding a single
+  key usable for the requested operation.
+- Share signing fallback, recipient preparation, signer lookup and key
+  updates across software and smartcard operations. Consolidate verifier
+  fingerprint selection and keyserver error handling.
 
 ### Fixed
 

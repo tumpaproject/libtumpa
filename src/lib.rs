@@ -113,3 +113,6 @@ pub type Passphrase = Zeroizing<String>;
 /// drop. libtumpa functions that accept a card PIN require `&Pin` to
 /// force the caller into the zeroing container.
 pub type Pin = Zeroizing<Vec<u8>>;
+
+#[cfg(test)]
+mod test_support;

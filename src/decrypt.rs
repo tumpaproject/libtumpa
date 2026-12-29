@@ -147,6 +147,40 @@ fn classify_decrypt_verify_signature(
     }
 }
 
+// Both backends resolve the signer synchronously. Keep the matching
+// metadata for classification so there is no second lookup.
+type SignerResolver<'a> = dyn FnMut(&[String]) -> Option<Vec<u8>> + 'a;
+
+fn decrypt_with_signer_lookup(
+    store: &KeyStore,
+    decrypt: impl FnOnce(&mut SignerResolver<'_>) -> Result<wecanencrypt::DecryptVerifyResult>,
+) -> Result<DecryptVerifyResult> {
+    let mut resolved_signer = None;
+    let result = decrypt(&mut |issuer_ids| {
+        match store::resolve_from_issuer_ids(store, issuer_ids) {
+            Ok(Some((cert_bytes, key_info))) => {
+                resolved_signer = Some(key_info);
+                Some(cert_bytes)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                // Keystore failure (DB/IO) on signer lookup. Log so
+                // it isn't silently flattened into UnknownKey; we
+                // still hand back the decrypted plaintext.
+                log::warn!("signer lookup failed for {issuer_ids:?}: {e}");
+                None
+            }
+        }
+    })?;
+
+    let outcome = classify_decrypt_verify_signature(result.signature, resolved_signer);
+
+    Ok(DecryptVerifyResult {
+        plaintext: Zeroizing::new(result.plaintext),
+        outcome,
+    })
+}
+
 /// Decrypt `ciphertext` with a software secret key, and if the inner
 /// payload was sign-then-encrypted, look up the signer in `store` and
 /// verify the inner signature.
@@ -161,37 +195,9 @@ pub fn decrypt_and_verify_with_key(
     ciphertext: &[u8],
     passphrase: &Passphrase,
 ) -> Result<DecryptVerifyResult> {
-    // Capture the resolved (cert_bytes, key_info) for whichever issuer
-    // matched, so that on Good/Bad we can return the KeyInfo without
-    // re-resolving. The closure runs synchronously inside the wecanencrypt
-    // call, so a `RefCell`-style indirection isn't needed; we capture
-    // into a mutable local via `&mut` over the closure.
-    let mut resolved_signer: Option<KeyInfo> = None;
-
-    let result =
-        wecanencrypt::decrypt_and_verify(key_data, ciphertext, passphrase.as_str(), |issuer_ids| {
-            match store::resolve_from_issuer_ids(store, issuer_ids) {
-                Ok(Some((cert_bytes, key_info))) => {
-                    resolved_signer = Some(key_info);
-                    Some(cert_bytes)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    // Keystore failure (DB/IO) on signer lookup. Log so
-                    // it isn't silently flattened into UnknownKey; we
-                    // still hand back the decrypted plaintext.
-                    log::warn!("signer lookup failed for {issuer_ids:?}: {e}");
-                    None
-                }
-            }
-        })
-        .map_err(|e| Error::Decrypt(format!("decrypt_and_verify: {e}")))?;
-
-    let outcome = classify_decrypt_verify_signature(result.signature, resolved_signer);
-
-    Ok(DecryptVerifyResult {
-        plaintext: Zeroizing::new(result.plaintext),
-        outcome,
+    decrypt_with_signer_lookup(store, |resolve| {
+        wecanencrypt::decrypt_and_verify(key_data, ciphertext, passphrase.as_str(), resolve)
+            .map_err(|e| Error::Decrypt(format!("decrypt_and_verify: {e}")))
     })
 }
 
@@ -298,36 +304,15 @@ mod card_decryption {
         ident: Option<&str>,
     ) -> Result<super::DecryptVerifyResult> {
         crate::card::check_card_key(key_data)?;
-        let mut resolved_signer: Option<KeyInfo> = None;
-
-        let result = wecanencrypt::card::decrypt_and_verify_on_card(
-            ciphertext,
-            key_data,
-            pin.as_slice(),
-            ident,
-            |issuer_ids| match super::store::resolve_from_issuer_ids(store, issuer_ids) {
-                Ok(Some((cert_bytes, key_info))) => {
-                    resolved_signer = Some(key_info);
-                    Some(cert_bytes)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    // Keystore failure on signer lookup. Mirror the
-                    // software path: log and continue rather than
-                    // silently downgrading to UnknownKey.
-                    log::warn!("signer lookup failed for {issuer_ids:?}: {e}");
-                    None
-                }
-            },
-        )
-        .map_err(|e| Error::Card(format!("decrypt_and_verify_on_card: {e}")))?;
-
-        // Share the same signer-revocation boundary as software decryption.
-        let outcome = super::classify_decrypt_verify_signature(result.signature, resolved_signer);
-
-        Ok(super::DecryptVerifyResult {
-            plaintext: Zeroizing::new(result.plaintext),
-            outcome,
+        decrypt_with_signer_lookup(store, |resolve| {
+            wecanencrypt::card::decrypt_and_verify_on_card(
+                ciphertext,
+                key_data,
+                pin.as_slice(),
+                ident,
+                resolve,
+            )
+            .map_err(|e| Error::Card(format!("decrypt_and_verify_on_card: {e}")))
         })
     }
 }
@@ -341,18 +326,15 @@ pub use card_decryption::{
 mod tests {
     use super::*;
     use crate::revocation::test_support::{parse_secret_key, revoke_subkey};
+    use crate::test_support::{
+        alice_and_bob, alice_key, alice_with_secret_store, bob_inbox, in_memory_store, pw,
+    };
     use pgp::types::KeyDetails as _;
-    use wecanencrypt::{create_key_simple, encrypt_bytes, sign_and_encrypt_to_multiple, KeyStore};
-
-    fn pw(s: &str) -> Passphrase {
-        Passphrase::new(s.to_string())
-    }
+    use wecanencrypt::{encrypt_bytes, sign_and_encrypt_to_multiple};
 
     #[test]
     fn decrypt_and_verify_with_key_unsigned() {
-        let alice = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&alice.secret_key).unwrap();
+        let (alice, store) = alice_with_secret_store();
 
         let ct = encrypt_bytes(alice.public_key.as_bytes(), b"hello", true).unwrap();
 
@@ -364,13 +346,9 @@ mod tests {
 
     #[test]
     fn decrypt_and_verify_with_key_good() {
-        let alice = create_key_simple("alice-pw", &["Alice <a@example.com>"]).unwrap();
-        let bob = create_key_simple("bob-pw", &["Bob <b@example.com>"]).unwrap();
+        let (alice, bob) = alice_and_bob();
 
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&bob.secret_key).unwrap();
-        // Alice's public key is what we'd have for incoming mail.
-        store.import_key(alice.public_key.as_bytes()).unwrap();
+        let store = bob_inbox(&alice, &bob);
 
         let ct = sign_and_encrypt_to_multiple(
             &alice.secret_key,
@@ -394,7 +372,7 @@ mod tests {
                 assert!(key_info
                     .user_ids
                     .iter()
-                    .any(|u| u.value.contains("a@example.com")));
+                    .any(|u| u.value.contains("alice@example.com")));
                 assert_eq!(verifier_fingerprint.len(), 40);
             }
             other => panic!("expected Good, got {other:?}"),
@@ -405,8 +383,7 @@ mod tests {
     /// trusted `Good` outcome after the revoked certificate is imported.
     #[test]
     fn decrypt_and_verify_with_key_rejects_revoked_signer() {
-        let alice = create_key_simple("alice-pw", &["Alice <a@example.com>"]).unwrap();
-        let bob = create_key_simple("bob-pw", &["Bob <b@example.com>"]).unwrap();
+        let (alice, bob) = alice_and_bob();
         let ciphertext = sign_and_encrypt_to_multiple(
             &alice.secret_key,
             "alice-pw",
@@ -417,7 +394,7 @@ mod tests {
         .unwrap();
         let revoked_alice = wecanencrypt::revoke_key(&alice.secret_key, "alice-pw").unwrap();
 
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&bob.secret_key).unwrap();
         store.import_key(&revoked_alice).unwrap();
 
@@ -435,8 +412,7 @@ mod tests {
     /// has a genuine self-issued revocation in the stored certificate.
     #[test]
     fn decrypt_and_verify_with_key_rejects_revoked_signing_subkey() {
-        let alice = create_key_simple("alice-pw", &["Alice <a@example.com>"]).unwrap();
-        let bob = create_key_simple("bob-pw", &["Bob <b@example.com>"]).unwrap();
+        let (alice, bob) = alice_and_bob();
         let ciphertext = sign_and_encrypt_to_multiple(
             &alice.secret_key,
             "alice-pw",
@@ -448,9 +424,7 @@ mod tests {
 
         // Resolve and verify once with the live certificate to obtain the
         // exact verifier selected by the real sign-and-encrypt path.
-        let live_store = KeyStore::open_in_memory().unwrap();
-        live_store.import_key(&bob.secret_key).unwrap();
-        live_store.import_key(alice.public_key.as_bytes()).unwrap();
+        let live_store = bob_inbox(&alice, &bob);
         let live =
             decrypt_and_verify_with_key(&live_store, &bob.secret_key, &ciphertext, &pw("bob-pw"))
                 .unwrap();
@@ -473,7 +447,7 @@ mod tests {
             })
             .expect("signature verifier must identify a signing subkey");
         let revoked_alice = revoke_subkey(&secret_key, "alice-pw", signing_index);
-        let revoked_store = KeyStore::open_in_memory().unwrap();
+        let revoked_store = in_memory_store();
         revoked_store.import_key(&bob.secret_key).unwrap();
         revoked_store.import_key(&revoked_alice).unwrap();
 
@@ -504,10 +478,9 @@ mod tests {
 
     #[test]
     fn decrypt_and_verify_with_key_unknown_signer() {
-        let alice = create_key_simple("alice-pw", &["Alice <a@example.com>"]).unwrap();
-        let bob = create_key_simple("bob-pw", &["Bob <b@example.com>"]).unwrap();
+        let (alice, bob) = alice_and_bob();
 
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&bob.secret_key).unwrap();
         // Alice's pubkey deliberately NOT imported.
 
@@ -532,9 +505,7 @@ mod tests {
 
     #[test]
     fn decrypt_and_verify_with_key_wrong_passphrase() {
-        let alice = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&alice.secret_key).unwrap();
+        let (alice, store) = alice_with_secret_store();
         let ct = encrypt_bytes(alice.public_key.as_bytes(), b"hello", true).unwrap();
 
         let err =
@@ -544,7 +515,7 @@ mod tests {
 
     #[test]
     fn recipients_of_returns_key_ids() {
-        let alice = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let alice = alice_key("pw");
         let ct = encrypt_bytes(alice.public_key.as_bytes(), b"hello", true).unwrap();
         let kids = recipients_of(&ct).unwrap();
         assert!(!kids.is_empty());
@@ -552,9 +523,7 @@ mod tests {
 
     #[test]
     fn find_software_decryption_key_matches() {
-        let alice = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&alice.secret_key).unwrap();
+        let (alice, store) = alice_with_secret_store();
 
         let ct = encrypt_bytes(alice.public_key.as_bytes(), b"hello", true).unwrap();
         let found = find_software_decryption_key(&store, &ct).unwrap();
@@ -569,8 +538,8 @@ mod tests {
 
     #[test]
     fn find_software_decryption_key_missing() {
-        let alice = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key("pw");
+        let store = in_memory_store();
         // Key NOT imported.
 
         let ct = encrypt_bytes(alice.public_key.as_bytes(), b"hello", true).unwrap();

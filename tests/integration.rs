@@ -1,34 +1,21 @@
 //! Cross-module end-to-end workflow tests.
 //!
-//! Every test uses [`KeyStore::open_in_memory`] so the tumpa `~/.tumpa`
+//! Every test uses [`libtumpa::KeyStore::open_in_memory`] so the tumpa `~/.tumpa`
 //! directory is never touched.
 
+mod common;
+
+use common::{alice_store, pw};
 use jiff::{SignedDuration, Timestamp};
 use libtumpa::{
     decrypt, encrypt, key,
     sign::{self, Secret, SecretRequest, SignBackend},
-    store, verify, KeyStore, Passphrase, SubkeyFlags,
+    store, verify,
 };
-
-fn in_memory_store() -> KeyStore {
-    KeyStore::open_in_memory().unwrap()
-}
-
-fn pw(s: &str) -> Passphrase {
-    Passphrase::new(s.to_string())
-}
 
 #[test]
 fn full_software_workflow() {
-    let store = in_memory_store();
-
-    // Generate & import.
-    let params = key::GenerateKeyParams {
-        uids: vec!["Alice <alice@example.com>".into()],
-        subkey_flags: SubkeyFlags::all(),
-        ..Default::default()
-    };
-    let info = key::generate_and_import(&store, params, &pw("pw")).unwrap();
+    let (store, info) = alice_store("pw");
     let fp = info.fingerprint.clone();
     assert!(info.is_secret);
 
@@ -64,16 +51,7 @@ fn full_software_workflow() {
 
 #[test]
 fn uid_lifecycle() {
-    let store = in_memory_store();
-    let info = key::generate_and_import(
-        &store,
-        key::GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        },
-        &pw("pw"),
-    )
-    .unwrap();
+    let (store, info) = alice_store("pw");
 
     let info = key::add_uid(
         &store,
@@ -102,16 +80,7 @@ fn uid_lifecycle() {
 
 #[test]
 fn expiry_updates_propagate_to_subkeys() {
-    let store = in_memory_store();
-    let info = key::generate_and_import(
-        &store,
-        key::GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        },
-        &pw("pw"),
-    )
-    .unwrap();
+    let (store, info) = alice_store("pw");
 
     let new_expiry = Timestamp::now() + SignedDuration::from_hours(365 * 24);
     let updated = key::update_expiry(&store, &info.fingerprint, new_expiry, &pw("pw")).unwrap();
@@ -124,21 +93,7 @@ fn expiry_updates_propagate_to_subkeys() {
 
 #[test]
 fn availability_reflects_subkey_state() {
-    let store = in_memory_store();
-    let info = key::generate_and_import(
-        &store,
-        key::GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            subkey_flags: SubkeyFlags {
-                encryption: true,
-                signing: true,
-                authentication: true,
-            },
-            ..Default::default()
-        },
-        &pw("pw"),
-    )
-    .unwrap();
+    let (store, info) = alice_store("pw");
 
     let avail = key::available_subkeys(&store, &info.fingerprint).unwrap();
     assert!(avail.encryption);
@@ -152,16 +107,7 @@ fn card_links_persist_in_card_keys_table() {
     use libtumpa::card::link as card_link;
     use wecanencrypt::card::CardInfo;
 
-    let store = in_memory_store();
-    let info = key::generate_and_import(
-        &store,
-        key::GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        },
-        &pw("pw"),
-    )
-    .unwrap();
+    let (store, info) = alice_store("pw");
 
     let card = CardInfo {
         ident: "0006:00000001".into(),

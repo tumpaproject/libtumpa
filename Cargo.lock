@@ -1699,6 +1699,7 @@ dependencies = [
  "dirs",
  "env_logger",
  "hex",
+ "http",
  "jiff",
  "log",
  "pgp",
@@ -1708,6 +1709,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.27",
+ "tokio",
  "wecanencrypt",
  "zeroize",
 ]
