@@ -129,9 +129,11 @@ pub async fn request_verification(token: &str, email: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fetch a key by email via WKD / keyserver and import it into `store`.
+/// Fetch a certificate by email via WKD and import it into `store`.
 ///
-/// Thin wrapper around [`wecanencrypt::fetch_key_by_email`].
+/// [`wecanencrypt::fetch_key_by_email`] connects directly over HTTPS without
+/// system proxies. It requires a live, self-certified user ID matching
+/// `email` and returns the complete certificate, including other user IDs.
 pub fn wkd_fetch_and_import(store: &KeyStore, email: &str) -> Result<String> {
     let data = wecanencrypt::fetch_key_by_email(email)
         .map_err(|e| Error::Network(format!("fetch_key_by_email: {e}")))?;

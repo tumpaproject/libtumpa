@@ -60,7 +60,9 @@
 //!
 //! ## Features
 //!
-//! - `card` (default) — smartcard ops
+//! - `card` (default) — desktop smartcard operations via PC/SC
+//! - `card-mobile` — smartcard operations via an application-provided
+//!   transport. Disable default features to build without PC/SC.
 //! - `network` — WKD fetch + VKS upload (`libtumpa::network`)
 
 pub mod cache;

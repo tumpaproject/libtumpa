@@ -34,10 +34,29 @@ dispatch, and (optionally) WKD fetch + VKS upload/verify.
 
 ## Features
 
-- `card` (default) — smartcard operations via wecanencrypt's `card`
-  feature.
+- `card` (default) — desktop smartcard operations via PC/SC
+  (`wecanencrypt/card-pcsc`).
+- `card-mobile` — use an application-provided smartcard transport
+  (`wecanencrypt/card-external`). Disable default features to build
+  without PC/SC.
 - `network` — WKD fetch + keys.openpgp.org (VKS) upload / email
-  verification.
+  verification. WKD connects directly over HTTPS without system proxies
+  and requires a live, self-certified user ID matching the email address.
+
+## Upgrading to 0.5.2
+
+If your application passes types such as `KeyStore` or `KeyInfo` between
+libtumpa and a direct dependency on wecanencrypt, update that dependency
+to `0.20` as well. You can also import these types from `libtumpa`.
+
+On first open, wecanencrypt 0.20 upgrades older keystores to schema v10.
+It rebuilds the subkey index from verified bindings and refreshes cached
+display user IDs, expiry dates and revocation status. No manual re-import
+is needed.
+
+For subkey expiry updates, pass a full fingerprint (40 hex digits for V4
+or 64 for V6) or a 16-digit hexadecimal key ID. Shorter identifiers and
+revoked subkeys are rejected.
 
 ## Quick start
 

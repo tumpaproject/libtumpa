@@ -71,6 +71,9 @@ pub fn update_key_expiry_on_card(
 }
 
 /// Update only the specified subkeys' expiry on the card.
+///
+/// Pass full V4 or V6 fingerprints or 16-digit hexadecimal key IDs.
+/// Revoked subkeys cannot be renewed.
 pub fn update_selected_subkeys_expiry_on_card(
     store: &KeyStore,
     key_fingerprint: &str,

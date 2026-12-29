@@ -22,7 +22,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # libtumpa's default features pull in wecanencrypt's `card` feature,
+      # libtumpa's default features pull in wecanencrypt's `card-pcsc` feature,
       # which links against libpcsclite — needed for `cargo publish`
       # (which compiles the crate during verification) to succeed.
       - name: Install system dependencies

@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.2] - 2026-12-29
+
+### Changed
+
+- Upgrade wecanencrypt from 0.19.1 to 0.20.0. Opening an existing keystore
+  automatically migrates it to schema v10, rebuilding the subkey index and
+  refreshing cached user IDs, expiry dates and revocation status.
+
+### Security
+
+- Require verified subkey bindings, including back-signatures for signing
+  subkeys, when indexing keys. Reject revoked subkeys during expiry updates.
+- Limit decompressed messages to 64 MiB during software and card decryption.
+- Report a single error for invalid ciphertext during smartcard decryption
+  while preserving distinct PIN and connection errors.
+- Require direct HTTPS for WKD lookups and a live, self-certified user ID
+  matching the requested email address.
+
 ## [0.5.1] - 2026-12-21
 
 ### Added

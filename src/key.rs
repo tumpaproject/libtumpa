@@ -282,6 +282,9 @@ pub fn update_expiry(
 }
 
 /// Update the expiry of only the specified subkeys (primary is untouched).
+///
+/// Pass full V4 or V6 fingerprints or 16-digit hexadecimal key IDs.
+/// Revoked subkeys cannot be renewed.
 pub fn update_subkey_expiry(
     store: &KeyStore,
     fingerprint: &str,
