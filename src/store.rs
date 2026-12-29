@@ -178,6 +178,10 @@ fn unsafe_keystore_path(path: &Path, reason: &str) -> Error {
 /// Open the tumpa keystore at the given path or fall back to
 /// [`paths::default_keystore_path`].
 ///
+/// Opening an older keystore automatically migrates its schema. The upgrade
+/// to wecanencrypt 0.20 rebuilds the subkey index from verified bindings and
+/// refreshes cached display user IDs, expiry dates and revocation status.
+///
 /// Creates the parent directory and database file if they don't exist.
 /// On Unix, newly created explicitly named parent directories use `0700` and
 /// database files use `0600`. Existing paths with group/other access are

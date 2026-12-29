@@ -246,7 +246,17 @@ pub fn change_password(
     Ok(())
 }
 
-/// Update the expiry of the primary key and every non-certification subkey.
+/// Skip revoked subkeys only for bulk renewal. Explicit selections must
+/// reach wecanencrypt unchanged so it can reject revoked targets.
+pub(crate) fn bulk_expiry_fingerprints(info: &KeyInfo) -> Vec<&str> {
+    info.subkeys
+        .iter()
+        .filter(|sk| sk.key_type != KeyType::Certification && !sk.is_revoked)
+        .map(|sk| sk.fingerprint.as_str())
+        .collect()
+}
+
+/// Update the primary key and all non-certification subkeys except revoked ones.
 pub fn update_expiry(
     store: &KeyStore,
     fingerprint: &str,
@@ -259,18 +269,11 @@ pub fn update_expiry(
 
     let updated = update_primary_expiry(&cert_data, expiry, password.as_str())?;
 
-    let subkey_fps: Vec<String> = info
-        .subkeys
-        .iter()
-        .filter(|sk| sk.key_type != KeyType::Certification)
-        .map(|sk| sk.fingerprint.clone())
-        .collect();
-
+    let subkey_fps = bulk_expiry_fingerprints(&info);
     let final_cert = if subkey_fps.is_empty() {
         updated
     } else {
-        let fp_refs: Vec<&str> = subkey_fps.iter().map(|s| s.as_str()).collect();
-        update_subkeys_expiry(&updated, &fp_refs, expiry, password.as_str())?
+        update_subkeys_expiry(&updated, &subkey_fps, expiry, password.as_str())?
     };
 
     store
@@ -282,6 +285,9 @@ pub fn update_expiry(
 }
 
 /// Update the expiry of only the specified subkeys (primary is untouched).
+///
+/// Pass full V4 or V6 fingerprints or 16-digit hexadecimal key IDs.
+/// Revoked subkeys cannot be renewed.
 pub fn update_subkey_expiry(
     store: &KeyStore,
     fingerprint: &str,
@@ -357,6 +363,44 @@ mod tests {
 
     fn pw(s: &str) -> Passphrase {
         Passphrase::new(s.to_string())
+    }
+
+    #[test]
+    fn bulk_expiry_skips_revoked_subkeys_but_explicit_renewal_fails() {
+        use crate::revocation::test_support::{parse_secret_key, revoke_subkey};
+
+        let store = in_memory_store();
+        let key = wecanencrypt::create_key_simple("", &["Alice <alice@example.com>"]).unwrap();
+        let revoked = revoke_subkey(&parse_secret_key(&key.secret_key), "", 0);
+        let info = import_secret(&store, &revoked).unwrap();
+        let revoked_sk = info.subkeys.iter().find(|sk| sk.is_revoked).unwrap();
+        assert!(info.subkeys.iter().any(|sk| !sk.is_revoked));
+        let expiry = Timestamp::from_second(Timestamp::now().as_second() + 86400).unwrap();
+
+        let updated = update_expiry(&store, &info.fingerprint, expiry, &pw("")).unwrap();
+        assert_eq!(updated.expiration_time, Some(expiry));
+        assert_eq!(updated.subkeys.len(), info.subkeys.len());
+        for sk in &updated.subkeys {
+            if sk.fingerprint == revoked_sk.fingerprint {
+                assert!(sk.is_revoked);
+                assert_eq!(sk.expiration_time, revoked_sk.expiration_time);
+            } else {
+                assert!(!sk.is_revoked);
+                assert_eq!(sk.expiration_time, Some(expiry));
+            }
+        }
+
+        let result = update_subkey_expiry(
+            &store,
+            &info.fingerprint,
+            &[&revoked_sk.fingerprint],
+            expiry,
+            &pw(""),
+        );
+        assert!(matches!(
+            result,
+            Err(Error::Wecanencrypt(wecanencrypt::Error::KeyRevoked))
+        ));
     }
 
     #[test]

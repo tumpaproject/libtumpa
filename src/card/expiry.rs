@@ -4,7 +4,7 @@
 
 use jiff::Timestamp;
 use wecanencrypt::card::{update_primary_expiry_on_card, update_subkeys_expiry_on_card};
-use wecanencrypt::{KeyInfo, KeyStore, KeyType};
+use wecanencrypt::{KeyInfo, KeyStore};
 
 use super::require_safe_implicit_card_target;
 use crate::error::{Error, Result};
@@ -18,8 +18,8 @@ fn expiry_seconds_from_now(expiry: Timestamp) -> Result<u64> {
     Ok(seconds as u64)
 }
 
-/// Update the primary key and every non-certification subkey expiry, using
-/// the card's signing/authentication key as the signer (PIN-gated).
+/// Update the expiry of the primary key and all non-certification subkeys
+/// except revoked ones, using the card's signing/authentication key.
 ///
 /// When `ident` is `None` and multiple cards are connected, this function
 /// refuses to run; pass `ident` to disambiguate. The ident is threaded to
@@ -46,18 +46,11 @@ pub fn update_key_expiry_on_card(
     let updated = update_primary_expiry_on_card(armored.as_bytes(), seconds, pin.as_slice(), ident)
         .map_err(|e| Error::Card(format!("update_primary_expiry_on_card: {e}")))?;
 
-    let subkey_fps: Vec<String> = info
-        .subkeys
-        .iter()
-        .filter(|sk| sk.key_type != KeyType::Certification)
-        .map(|sk| sk.fingerprint.clone())
-        .collect();
-
+    let subkey_fps = crate::key::bulk_expiry_fingerprints(&info);
     let final_cert = if subkey_fps.is_empty() {
         updated
     } else {
-        let fp_refs: Vec<&str> = subkey_fps.iter().map(|s| s.as_str()).collect();
-        update_subkeys_expiry_on_card(&updated, &fp_refs, seconds, pin.as_slice(), ident)
+        update_subkeys_expiry_on_card(&updated, &subkey_fps, seconds, pin.as_slice(), ident)
             .map_err(|e| Error::Card(format!("update_subkeys_expiry_on_card: {e}")))?
     };
 
@@ -71,6 +64,9 @@ pub fn update_key_expiry_on_card(
 }
 
 /// Update only the specified subkeys' expiry on the card.
+///
+/// Pass full V4 or V6 fingerprints or 16-digit hexadecimal key IDs.
+/// Revoked subkeys cannot be renewed.
 pub fn update_selected_subkeys_expiry_on_card(
     store: &KeyStore,
     key_fingerprint: &str,

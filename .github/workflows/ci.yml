@@ -50,7 +50,7 @@ jobs:
               )
           PY
 
-      # PC/SC stack + tools required by wecanencrypt's `card` feature.
+      # PC/SC stack + tools required by wecanencrypt's `card-pcsc` feature.
       # pcscd actually runs (launched below with JCECARD_STORAGE_DIR) so
       # libtumpa's card paths can talk to an emulated OpenPGP card in CI.
       - name: Install system dependencies
