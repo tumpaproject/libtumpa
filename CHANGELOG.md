@@ -8,10 +8,16 @@
   automatically migrates it to schema v10, rebuilding the subkey index and
   refreshing cached user IDs, expiry dates and revocation status.
 
+### Fixed
+
+- Skip revoked subkeys when renewing a key and its subkeys together, both
+  in software and on smartcards. Explicitly requesting renewal of a revoked
+  subkey still fails.
+
 ### Security
 
 - Require verified subkey bindings, including back-signatures for signing
-  subkeys, when indexing keys. Reject revoked subkeys during expiry updates.
+  subkeys, when indexing keys.
 - Limit decompressed messages to 64 MiB during software and card decryption.
 - Report a single error for invalid ciphertext during smartcard decryption
   while preserving distinct PIN and connection errors.

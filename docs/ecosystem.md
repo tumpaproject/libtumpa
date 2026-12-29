@@ -5,14 +5,14 @@ in every build. The `card` and `card-mobile` features select transports
 independently of software key support.
 
 Keep the direct pgp dependency aligned with wecanencrypt. Both now use
-pgp 0.23.0, so signature parsing and verification share the same packet
+pgp 0.23.1, so signature parsing and verification share the same packet
 types. The revocation tests use rand 0.10 and pass a mutable RNG to
 `SignatureConfig::from_key`.
 
 ## Dependency check on 2026-12-29
 
-`cargo update -p wecanencrypt` upgraded wecanencrypt from 0.19.1 to 0.20.0
-without changing any transitive dependency versions. Confirm the shared
+The lockfile updates wecanencrypt from 0.19.1 to 0.20.0 and pgp from
+0.23.0 to 0.23.1. Confirm the shared
 pgp version with `cargo tree --locked --all-features -i pgp`.
 
 The card backend still pulls in sha2 0.10 through openpgp-card 0.7.4.

@@ -54,9 +54,10 @@ It rebuilds the subkey index from verified bindings and refreshes cached
 display user IDs, expiry dates and revocation status. No manual re-import
 is needed.
 
-For subkey expiry updates, pass a full fingerprint (40 hex digits for V4
-or 64 for V6) or a 16-digit hexadecimal key ID. Shorter identifiers and
-revoked subkeys are rejected.
+Bulk expiry updates skip revoked subkeys on both software keys and cards.
+To renew specific subkeys, pass a full fingerprint (40 hex digits for V4
+or 64 for V6) or a 16-digit hexadecimal key ID. Explicitly selecting a
+revoked subkey fails the entire request.
 
 ## Quick start
 
