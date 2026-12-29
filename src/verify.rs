@@ -69,7 +69,19 @@ pub enum VerifyOutcome {
 /// );
 /// ```
 pub fn sanitize_uid_for_status(uid: &str) -> String {
-    uid.chars().filter(|c| !c.is_control()).collect()
+    store::sanitize_for_error(uid)
+}
+
+fn good_signature(key_info: KeyInfo, issuer_ids: &[String]) -> VerifyOutcome {
+    let verifier_fingerprint = issuer_ids
+        .iter()
+        .find(|id| matches!(id.len(), 40 | 64))
+        .unwrap_or(&key_info.fingerprint)
+        .to_uppercase();
+    VerifyOutcome::Good {
+        key_info,
+        verifier_fingerprint,
+    }
 }
 
 /// Parse a detached signature (armored or binary).
@@ -112,16 +124,7 @@ pub fn verify_detached(store: &KeyStore, data: &[u8], sig_bytes: &[u8]) -> Resul
         && wecanencrypt::verify_bytes_detached(&cert_data, data, sig_bytes).unwrap_or(false);
 
     if valid {
-        let verifier_fp = issuer_ids
-            .iter()
-            .find(|id| matches!(id.len(), 40 | 64))
-            .cloned()
-            .unwrap_or_else(|| cert_info.fingerprint.clone())
-            .to_uppercase();
-        Ok(VerifyOutcome::Good {
-            key_info: cert_info,
-            verifier_fingerprint: verifier_fp,
-        })
+        Ok(good_signature(cert_info, &issuer_ids))
     } else {
         Ok(VerifyOutcome::Bad {
             key_info: cert_info,
@@ -203,16 +206,7 @@ pub fn verify_inline(store: &KeyStore, signed_message: &[u8]) -> Result<VerifyOu
 
         let cert = parse_verifying_cert(&cert_data)?;
         if verify_signature_with_cert(&cert, &issuer_ids, sig, normalized_text.as_bytes()) {
-            let verifier_fp = issuer_ids
-                .iter()
-                .find(|id| matches!(id.len(), 40 | 64))
-                .cloned()
-                .unwrap_or_else(|| cert_info.fingerprint.clone())
-                .to_uppercase();
-            return Ok(VerifyOutcome::Good {
-                key_info: cert_info,
-                verifier_fingerprint: verifier_fp,
-            });
+            return Ok(good_signature(cert_info, &issuer_ids));
         }
         if first_bad.is_none() {
             first_bad = Some(cert_info);
@@ -302,13 +296,11 @@ fn verify_signature_with_cert(
 mod tests {
     use super::*;
     use crate::revocation::test_support::{parse_secret_key, revoke_subkey};
-    use wecanencrypt::{create_key_simple, KeyStore};
+    use crate::test_support::{alice_key, alice_with_secret_store, in_memory_store};
 
     #[test]
     fn verify_good_signature() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&key.secret_key).unwrap();
+        let (key, store) = alice_with_secret_store();
 
         let sig = wecanencrypt::sign_bytes_detached(&key.secret_key, b"hello", "pw").unwrap();
         let outcome = verify_detached(&store, b"hello", sig.as_bytes()).unwrap();
@@ -319,11 +311,11 @@ mod tests {
     /// Detached verification must enforce the shared non-revoked `Good`
     /// contract even when the signature predates primary-key revocation.
     fn verify_detached_rejects_revoked_primary_key() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         // Sign while usable, then import the revoked form of the certificate.
         let signature = wecanencrypt::sign_bytes_detached(&key.secret_key, b"hello", "pw").unwrap();
         let revoked = wecanencrypt::revoke_key(&key.secret_key, "pw").unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&revoked).unwrap();
 
         let outcome = verify_detached(&store, b"hello", signature.as_bytes()).unwrap();
@@ -335,8 +327,8 @@ mod tests {
 
     #[test]
     fn verify_unknown_key() {
-        let alice = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key("pw");
+        let store = in_memory_store();
         // Alice's key is NOT imported into the store.
 
         let sig = wecanencrypt::sign_bytes_detached(&alice.secret_key, b"hello", "pw").unwrap();
@@ -365,9 +357,7 @@ mod tests {
 
     #[test]
     fn verify_bad_signature() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&key.secret_key).unwrap();
+        let (key, store) = alice_with_secret_store();
 
         let sig = wecanencrypt::sign_bytes_detached(&key.secret_key, b"hello", "pw").unwrap();
         // Verify against different data
@@ -377,9 +367,7 @@ mod tests {
 
     #[test]
     fn verify_inline_good() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&key.secret_key).unwrap();
+        let (key, store) = alice_with_secret_store();
 
         let signed = wecanencrypt::sign_bytes_cleartext(&key.secret_key, b"hello\n", "pw").unwrap();
         let outcome = verify_inline(&store, &signed).unwrap();
@@ -399,8 +387,8 @@ mod tests {
         // Common path when a user runs `gpg --import` of an armored public
         // key: wecanencrypt stores the armored bytes verbatim. `verify_inline`
         // must therefore handle armored cert bytes (not just binary).
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let key = alice_key("pw");
+        let store = in_memory_store();
         store.import_key(key.public_key.as_bytes()).unwrap();
 
         let signed = wecanencrypt::sign_bytes_cleartext(&key.secret_key, b"hello\n", "pw").unwrap();
@@ -413,12 +401,12 @@ mod tests {
 
     #[test]
     fn verify_inline_rejects_revoked_primary_key() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         // Preserve a signature made while the signer was usable, then replace
         // the keystore entry with the revoked form of the same certificate.
         let signed = wecanencrypt::sign_bytes_cleartext(&key.secret_key, b"hello\n", "pw").unwrap();
         let revoked = wecanencrypt::revoke_key(&key.secret_key, "pw").unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&revoked).unwrap();
 
         let outcome = verify_inline(&store, &signed).unwrap();
@@ -432,7 +420,7 @@ mod tests {
     /// Inline verification must reject a signature whose exact issuer subkey
     /// has a genuine self-issued revocation in the stored certificate.
     fn verify_inline_rejects_revoked_issuer_subkey() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         let signed = wecanencrypt::sign_bytes_cleartext(&key.secret_key, b"hello\n", "pw").unwrap();
         let secret_key = parse_secret_key(&key.secret_key);
 
@@ -465,7 +453,7 @@ mod tests {
             .position(|subkey| subkey.key.fingerprint() == signing_subkey.key.fingerprint())
             .unwrap();
         let revoked = revoke_subkey(&secret_key, "pw", signing_index);
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&revoked).unwrap();
 
         let outcome = verify_inline(&store, &signed).unwrap();
@@ -486,7 +474,7 @@ mod tests {
     /// Revoking a different component must not invalidate a signature from a
     /// still-usable signing subkey on the same certificate.
     fn verify_inline_accepts_signer_when_unrelated_subkey_is_revoked() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         let signed = wecanencrypt::sign_bytes_cleartext(&key.secret_key, b"hello\n", "pw").unwrap();
         let secret_key = parse_secret_key(&key.secret_key);
         // Select a non-signing component so the signature issuer remains live.
@@ -507,7 +495,7 @@ mod tests {
                 .as_bytes(),
         );
         let revoked = revoke_subkey(&secret_key, "pw", unrelated_index);
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         store.import_key(&revoked).unwrap();
 
         let outcome = verify_inline(&store, &signed).unwrap();
@@ -528,8 +516,8 @@ mod tests {
 
     #[test]
     fn verify_inline_unknown_key() {
-        let alice = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
+        let alice = alice_key("pw");
+        let store = in_memory_store();
         // Alice's key is NOT imported.
 
         let signed =
@@ -540,9 +528,7 @@ mod tests {
 
     #[test]
     fn verify_inline_bad_signature() {
-        let key = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
-        let store = KeyStore::open_in_memory().unwrap();
-        store.import_key(&key.secret_key).unwrap();
+        let (key, store) = alice_with_secret_store();
 
         let signed = wecanencrypt::sign_bytes_cleartext(&key.secret_key, b"hello\n", "pw").unwrap();
         // Tamper the signed text inside the cleartext block. Replace
@@ -561,8 +547,29 @@ mod tests {
 
     #[test]
     fn verify_inline_rejects_non_cleartext() {
-        let store = KeyStore::open_in_memory().unwrap();
+        let store = in_memory_store();
         let err = verify_inline(&store, b"this is not a cleartext signed message").unwrap_err();
         assert!(matches!(err, Error::Verify(_)));
+    }
+
+    #[test]
+    fn verifier_prefers_first_full_fingerprint_and_falls_back_to_primary() {
+        let key = alice_key("");
+        let info = wecanencrypt::parse_key_bytes(&key.secret_key, true).unwrap();
+        let key_id = "ab".repeat(8);
+        for size in [20, 32] {
+            let fp = "cd".repeat(size);
+            let outcome =
+                good_signature(info.clone(), &[key_id.clone(), fp.clone(), "ef".repeat(20)]);
+            assert!(
+                matches!(outcome, VerifyOutcome::Good { verifier_fingerprint, .. }
+                if verifier_fingerprint == fp.to_uppercase())
+            );
+        }
+        let outcome = good_signature(info.clone(), &[key_id]);
+        assert!(
+            matches!(outcome, VerifyOutcome::Good { verifier_fingerprint, .. }
+            if verifier_fingerprint == info.fingerprint.to_uppercase())
+        );
     }
 }

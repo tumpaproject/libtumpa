@@ -13,10 +13,13 @@
 
 #![cfg(feature = "card")]
 
+mod common;
+
+use common::{alice_store, in_memory_store, pw};
 use libtumpa::{
     card::{admin::factory_reset_card, list_all_cards},
     decrypt::{self, DecryptVerifyOutcome},
-    encrypt, sign, KeyStore, Passphrase, Pin,
+    encrypt, key, sign, Pin,
 };
 use wecanencrypt::card::{upload_key_to_card, CardKeySlot};
 use wecanencrypt::{create_key_simple, parse_key_bytes};
@@ -71,10 +74,6 @@ fn fresh_key_with_uploaded_slot(uid: &str, slot: CardKeySlot) -> (String, Vec<u8
     (ident, key.secret_key.to_vec(), key.public_key.into_bytes())
 }
 
-fn pw(s: &str) -> Passphrase {
-    Passphrase::new(s.to_string())
-}
-
 fn pin(b: &[u8]) -> Pin {
     Pin::new(b.to_vec())
 }
@@ -90,65 +89,42 @@ fn find_signing_card_finds_uploaded_key() {
     assert!(!m.card.ident.is_empty(), "card ident should not be empty");
 }
 
-#[test]
-#[ignore = "requires a connected OpenPGP card (or jcecard emulator)"]
-fn sign_detached_dispatches_to_card() {
-    let (_ident, secret_key, public_key) =
+fn check_detached_dispatch(card_pin: &[u8], expected: sign::SignBackend) {
+    let (ident, secret_key, public_key) =
         fresh_key_with_uploaded_slot("Alice <alice@example.com>", CardKeySlot::Signing);
     let info = parse_key_bytes(&secret_key, true).unwrap();
-
-    let mut card_pin_requested = false;
-    let mut passphrase_requested = false;
-
+    let mut requests = Vec::new();
     let (sig, backend) = sign::sign_detached(&secret_key, &info, b"hello", |req| match req {
-        sign::SecretRequest::CardPin { .. } => {
-            card_pin_requested = true;
-            Ok(sign::Secret::Pin(pin(USER_PIN)))
+        sign::SecretRequest::CardPin { card_ident, .. } => {
+            assert_eq!(card_ident, ident);
+            requests.push("pin");
+            Ok(sign::Secret::Pin(pin(card_pin)))
         }
         sign::SecretRequest::KeyPassphrase { .. } => {
-            passphrase_requested = true;
+            requests.push("passphrase");
             Ok(sign::Secret::Passphrase(pw(KEY_PASSWORD)))
         }
     })
-    .expect("sign_detached failed");
+    .unwrap();
 
-    assert!(card_pin_requested, "card path should have been selected");
-    assert!(!passphrase_requested, "software fallback should not run");
-    assert_eq!(backend, sign::SignBackend::Card);
+    assert_eq!(backend, expected);
+    match expected {
+        sign::SignBackend::Card => assert_eq!(requests, ["pin"]),
+        sign::SignBackend::Software => assert_eq!(requests, ["pin", "passphrase"]),
+    }
+    assert!(wecanencrypt::verify_bytes_detached(&public_key, b"hello", sig.as_bytes()).unwrap());
+}
 
-    let valid = wecanencrypt::verify_bytes_detached(&public_key, b"hello", sig.as_bytes())
-        .expect("verify failed");
-    assert!(valid, "signature did not verify");
+#[test]
+#[ignore = "requires a connected OpenPGP card (or jcecard emulator)"]
+fn sign_detached_dispatches_to_card() {
+    check_detached_dispatch(USER_PIN, sign::SignBackend::Card);
 }
 
 #[test]
 #[ignore = "requires a connected OpenPGP card (or jcecard emulator)"]
 fn sign_detached_card_wrong_pin_falls_back_to_software() {
-    let (_ident, secret_key, public_key) =
-        fresh_key_with_uploaded_slot("Alice <alice@example.com>", CardKeySlot::Signing);
-    let info = parse_key_bytes(&secret_key, true).unwrap();
-
-    let mut card_pin_requested = false;
-    let mut passphrase_requested = false;
-
-    let (sig, backend) = sign::sign_detached(&secret_key, &info, b"data", |req| match req {
-        sign::SecretRequest::CardPin { .. } => {
-            card_pin_requested = true;
-            Ok(sign::Secret::Pin(pin(b"00000000")))
-        }
-        sign::SecretRequest::KeyPassphrase { .. } => {
-            passphrase_requested = true;
-            Ok(sign::Secret::Passphrase(pw(KEY_PASSWORD)))
-        }
-    })
-    .expect("sign_detached failed");
-
-    assert!(card_pin_requested);
-    assert!(passphrase_requested, "software fallback should run");
-    assert_eq!(backend, sign::SignBackend::Software);
-
-    let ok = wecanencrypt::verify_bytes_detached(&public_key, b"data", sig.as_bytes()).unwrap();
-    assert!(ok);
+    check_detached_dispatch(b"00000000", sign::SignBackend::Software);
 }
 
 #[test]
@@ -205,6 +181,24 @@ fn sign_cleartext_dispatches_to_card() {
 
     let ok = wecanencrypt::verify_bytes(&public_key, &signed).unwrap();
     assert!(ok);
+
+    // A failed PIN request should fall back exactly once, in order.
+    let mut requests = Vec::new();
+    let (fallback, backend) =
+        sign::sign_cleartext(&secret_key, &info, b"hello\n", |req| match req {
+            sign::SecretRequest::CardPin { .. } => {
+                requests.push("pin");
+                Err(libtumpa::Error::CardNotConnected)
+            }
+            sign::SecretRequest::KeyPassphrase { .. } => {
+                requests.push("passphrase");
+                Ok(sign::Secret::Passphrase(pw(KEY_PASSWORD)))
+            }
+        })
+        .unwrap();
+    assert_eq!(requests, ["pin", "passphrase"]);
+    assert_eq!(backend, sign::SignBackend::Software);
+    assert!(wecanencrypt::verify_bytes(&public_key, &fallback).unwrap());
 }
 
 #[test]
@@ -239,7 +233,7 @@ fn find_decryption_card_finds_uploaded_key() {
     // `find_decryption_card` resolves matched fingerprints through the
     // store (`find_by_subkey_fingerprint`), so the public cert needs to
     // be present.
-    let store = KeyStore::open_in_memory().unwrap();
+    let store = in_memory_store();
     store.import_key(&public_key).unwrap();
 
     let ct = wecanencrypt::encrypt_bytes(&public_key, b"sealed", true).unwrap();
@@ -268,7 +262,7 @@ fn decrypt_and_verify_on_card_good() {
     let (ident, _bob_secret, bob_public) =
         fresh_key_with_uploaded_slot("Bob <b@example.com>", CardKeySlot::Decryption);
 
-    let store = KeyStore::open_in_memory().unwrap();
+    let store = in_memory_store();
     store.import_key(alice.public_key.as_bytes()).unwrap();
     store.import_key(&bob_public).unwrap();
 
@@ -281,19 +275,23 @@ fn decrypt_and_verify_on_card_good() {
     )
     .unwrap();
 
-    let result =
-        decrypt::decrypt_and_verify_on_card(&store, &bob_public, &ct, &pin(USER_PIN), Some(&ident))
-            .expect("decrypt_and_verify_on_card failed");
+    let decrypt = |store| {
+        decrypt::decrypt_and_verify_on_card(store, &bob_public, &ct, &pin(USER_PIN), Some(&ident))
+            .unwrap()
+    };
+    let result = decrypt(&store);
     assert_eq!(result.plaintext.as_slice(), b"signed and sealed");
-    match result.outcome {
-        DecryptVerifyOutcome::Good { key_info, .. } => {
-            assert!(key_info
-                .user_ids
-                .iter()
-                .any(|u| u.value.contains("a@example.com")));
-        }
-        other => panic!("expected Good, got {other:?}"),
-    }
+    assert!(
+        matches!(result.outcome, DecryptVerifyOutcome::Good { key_info, .. }
+        if key_info.user_ids.iter().any(|u| u.value.contains("a@example.com")))
+    );
+
+    let unknown = decrypt(&in_memory_store());
+    assert_eq!(unknown.plaintext.as_slice(), b"signed and sealed");
+    assert!(
+        matches!(unknown.outcome, DecryptVerifyOutcome::UnknownKey { issuer_ids }
+        if !issuer_ids.is_empty())
+    );
 }
 
 #[test]
@@ -304,31 +302,104 @@ fn sign_and_encrypt_on_card_to_recipients_roundtrip() {
     let (ident, _alice_secret, alice_public) =
         fresh_key_with_uploaded_slot("Alice <alice@example.com>", CardKeySlot::Signing);
 
-    let store = KeyStore::open_in_memory().unwrap();
+    let store = in_memory_store();
     store.import_key(&alice_public).unwrap();
     store.import_key(&bob.secret_key).unwrap();
 
-    let ct = encrypt::sign_and_encrypt_on_card_to_recipients(
+    let message = b"hello, signed by card";
+    let visible = encrypt::sign_and_encrypt_on_card_to_recipients(
         &store,
         &alice_public,
         &pin(USER_PIN),
         Some(&ident),
         &["b@example.com"],
-        b"hello, signed by card",
+        message,
         true,
     )
-    .expect("sign_and_encrypt_on_card_to_recipients failed");
+    .unwrap();
+    let hidden = encrypt::sign_and_encrypt_on_card_to_recipients_with_hidden(
+        &store,
+        &alice_public,
+        &pin(USER_PIN),
+        Some(&ident),
+        &[],
+        &["b@example.com"],
+        message,
+        true,
+    )
+    .unwrap();
+    assert_eq!(
+        decrypt::recipients_of(&hidden).unwrap(),
+        ["0000000000000000"]
+    );
+    for ct in [visible, hidden] {
+        let result =
+            decrypt::decrypt_and_verify_with_key(&store, &bob.secret_key, &ct, &pw("bob-pw"))
+                .unwrap();
+        assert_eq!(result.plaintext.as_slice(), message);
+        assert!(
+            matches!(result.outcome, DecryptVerifyOutcome::Good { key_info, .. }
+            if key_info.user_ids.iter().any(|u| u.value.contains("alice@example.com")))
+        );
+    }
+}
 
-    let result =
-        decrypt::decrypt_and_verify_with_key(&store, &bob.secret_key, &ct, &pw("bob-pw")).unwrap();
-    assert_eq!(result.plaintext.as_slice(), b"hello, signed by card");
-    match result.outcome {
-        DecryptVerifyOutcome::Good { key_info, .. } => {
-            assert!(key_info
-                .user_ids
-                .iter()
-                .any(|u| u.value.contains("alice@example.com")));
+#[test]
+#[ignore = "requires a connected OpenPGP card (or jcecard emulator)"]
+fn card_expiry_updates_reload_the_public_certificate() {
+    use jiff::{SignedDuration, Timestamp};
+    use libtumpa::card::expiry::{
+        update_key_expiry_on_card, update_selected_subkeys_expiry_on_card,
+    };
+    use wecanencrypt::card::upload_primary_key_to_card;
+
+    let ident = test_card_ident();
+    let (source, info) = alice_store(KEY_PASSWORD);
+    let public = key::export_public_armored(&source, &info.fingerprint).unwrap();
+    let store = in_memory_store();
+    let fp = store.import_key(public.as_bytes()).unwrap();
+    reset_card_to_defaults(&ident);
+    upload_primary_key_to_card(
+        &source.export_key(&fp).unwrap(),
+        KEY_PASSWORD.as_bytes(),
+        CardKeySlot::Signing,
+        ADMIN_PIN,
+        Some(&ident),
+    )
+    .unwrap();
+
+    let expiry = Timestamp::now() + SignedDuration::from_hours(48);
+    let all = update_key_expiry_on_card(&store, &fp, expiry, &pin(USER_PIN), Some(&ident)).unwrap();
+    assert!(all.expiration_time.is_some());
+    assert!(all.subkeys.iter().all(|sk| sk.expiration_time.is_some()));
+    let subkey = &all.subkeys[0];
+    let selected = update_selected_subkeys_expiry_on_card(
+        &store,
+        &fp,
+        &[&subkey.fingerprint],
+        expiry + SignedDuration::from_hours(24),
+        &pin(USER_PIN),
+        Some(&ident),
+    )
+    .unwrap();
+    assert_eq!(selected.expiration_time, all.expiration_time);
+    let stored = store.get_key_info(&fp).unwrap();
+    for sk in &selected.subkeys {
+        let old = all
+            .subkeys
+            .iter()
+            .find(|old| old.fingerprint == sk.fingerprint)
+            .unwrap();
+        let saved = stored
+            .subkeys
+            .iter()
+            .find(|saved| saved.fingerprint == sk.fingerprint)
+            .unwrap();
+        assert_eq!(saved.expiration_time, sk.expiration_time);
+        if sk.fingerprint == subkey.fingerprint {
+            assert!(sk.expiration_time > old.expiration_time);
+        } else {
+            assert_eq!(sk.expiration_time, old.expiration_time);
         }
-        other => panic!("expected Good, got {other:?}"),
     }
 }

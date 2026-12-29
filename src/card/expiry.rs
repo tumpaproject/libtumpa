@@ -39,9 +39,7 @@ pub fn update_key_expiry_on_card(
     super::ensure_card_supported(&info)?;
     require_safe_implicit_card_target(ident)?;
 
-    let armored = store
-        .export_key_armored(key_fingerprint)
-        .map_err(|e| Error::KeyStore(format!("export_key_armored: {e}")))?;
+    let armored = crate::key::export_public_armored(store, key_fingerprint)?;
 
     let updated = update_primary_expiry_on_card(armored.as_bytes(), seconds, pin.as_slice(), ident)
         .map_err(|e| Error::Card(format!("update_primary_expiry_on_card: {e}")))?;
@@ -54,13 +52,7 @@ pub fn update_key_expiry_on_card(
             .map_err(|e| Error::Card(format!("update_subkeys_expiry_on_card: {e}")))?
     };
 
-    store
-        .update_key(key_fingerprint, &final_cert)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-
-    store
-        .get_key_info(key_fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    crate::key::save_and_reload(store, key_fingerprint, &final_cert)
 }
 
 /// Update only the specified subkeys' expiry on the card.
@@ -77,9 +69,7 @@ pub fn update_selected_subkeys_expiry_on_card(
 ) -> Result<KeyInfo> {
     let seconds = expiry_seconds_from_now(expiry)?;
 
-    let armored = store
-        .export_key_armored(key_fingerprint)
-        .map_err(|e| Error::KeyStore(format!("export_key_armored: {e}")))?;
+    let armored = crate::key::export_public_armored(store, key_fingerprint)?;
 
     super::check_card_key(armored.as_bytes())?;
     require_safe_implicit_card_target(ident)?;
@@ -92,11 +82,5 @@ pub fn update_selected_subkeys_expiry_on_card(
     )
     .map_err(|e| Error::Card(format!("update_subkeys_expiry_on_card: {e}")))?;
 
-    store
-        .update_key(key_fingerprint, &updated)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-
-    store
-        .get_key_info(key_fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    crate::key::save_and_reload(store, key_fingerprint, &updated)
 }

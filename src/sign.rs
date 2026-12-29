@@ -48,6 +48,13 @@ pub fn parse_digest_algo(s: &str) -> Result<HashAlgorithm> {
     }
 }
 
+fn checked_passphrase(passphrase: &Passphrase) -> Result<&str> {
+    if passphrase.is_empty() {
+        return Err(Error::Sign("empty passphrase".into()));
+    }
+    Ok(passphrase.as_str())
+}
+
 /// Sign `data` with a software secret key, producing an armored detached
 /// signature.
 pub fn sign_detached_with_key(
@@ -55,11 +62,7 @@ pub fn sign_detached_with_key(
     data: &[u8],
     passphrase: &Passphrase,
 ) -> Result<String> {
-    if passphrase.is_empty() {
-        // wecanencrypt will error, but catch it early for a clearer message.
-        return Err(Error::Sign("empty passphrase".into()));
-    }
-    wecanencrypt::sign_bytes_detached(key_data, data, passphrase.as_str())
+    wecanencrypt::sign_bytes_detached(key_data, data, checked_passphrase(passphrase)?)
         .map_err(|e| Error::Sign(format!("sign_bytes_detached: {e}")))
 }
 
@@ -73,11 +76,13 @@ pub fn sign_detached_with_key_and_hash(
     passphrase: &Passphrase,
     hash_algo: Option<HashAlgorithm>,
 ) -> Result<wecanencrypt::DetachedSignOutput> {
-    if passphrase.is_empty() {
-        return Err(Error::Sign("empty passphrase".into()));
-    }
-    wecanencrypt::sign_bytes_detached_with_hash(key_data, data, passphrase.as_str(), hash_algo)
-        .map_err(|e| Error::Sign(format!("sign_bytes_detached_with_hash: {e}")))
+    wecanencrypt::sign_bytes_detached_with_hash(
+        key_data,
+        data,
+        checked_passphrase(passphrase)?,
+        hash_algo,
+    )
+    .map_err(|e| Error::Sign(format!("sign_bytes_detached_with_hash: {e}")))
 }
 
 /// Sign `data` with a software secret key, producing a cleartext-signed
@@ -91,10 +96,7 @@ pub fn sign_cleartext_with_key(
     data: &[u8],
     passphrase: &Passphrase,
 ) -> Result<Vec<u8>> {
-    if passphrase.is_empty() {
-        return Err(Error::Sign("empty passphrase".into()));
-    }
-    wecanencrypt::sign_bytes_cleartext(key_data, data, passphrase.as_str())
+    wecanencrypt::sign_bytes_cleartext(key_data, data, checked_passphrase(passphrase)?)
         .map_err(|e| Error::Sign(format!("sign_bytes_cleartext: {e}")))
 }
 
@@ -198,10 +200,7 @@ pub struct DetachedSignResult {
 /// Extract the hash algorithm field from an armored detached signature.
 ///
 /// Used to surface the actual hash a card-backed signing produced
-/// (the card chooses; we don't override). For software signing the
-/// caller already knows the algorithm but we round-trip through this
-/// helper anyway for symmetry.
-#[allow(dead_code)]
+/// (the card chooses its own digest).
 fn hash_algorithm_of_armored_sig(armored: &[u8]) -> Result<HashAlgorithm> {
     use pgp::composed::{Deserializable, DetachedSignature};
     use std::io::Cursor;
@@ -237,8 +236,8 @@ pub enum Secret {
     Passphrase(Passphrase),
 }
 
-#[cfg(feature = "card")]
 impl Secret {
+    #[cfg(feature = "card")]
     fn into_pin(self) -> Result<Pin> {
         match self {
             Secret::Pin(p) => Ok(p),
@@ -255,6 +254,89 @@ impl Secret {
             )),
         }
     }
+}
+
+#[cfg(feature = "card")]
+fn try_card<T>(
+    key_data: &[u8],
+    key_info: &KeyInfo,
+    secret: &mut impl FnMut(SecretRequest<'_>) -> Result<Secret>,
+    sign: impl FnOnce(&Pin, &str) -> Result<T>,
+) -> Option<Result<T>> {
+    let card = match find_signing_card(key_data) {
+        Ok(matched) => matched?,
+        Err(e) => {
+            log::info!(
+                "could not enumerate smartcards ({e}); skipping card path, using software key"
+            );
+            return None;
+        }
+    };
+    let card_ident = &card.card.ident;
+    Some(
+        secret(SecretRequest::CardPin {
+            card_ident,
+            key_info,
+        })
+        .and_then(Secret::into_pin)
+        .and_then(|pin| sign(&pin, card_ident)),
+    )
+}
+
+enum SignatureFormat {
+    Detached,
+    Cleartext,
+}
+
+fn sign_with_fallback<C, T>(
+    key_info: &KeyInfo,
+    format: SignatureFormat,
+    card_attempt: Option<Result<C>>,
+    mut secret: impl FnMut(SecretRequest<'_>) -> Result<Secret>,
+    card_success: impl FnOnce(C) -> Result<T>,
+    software: impl FnOnce(&Passphrase) -> Result<T>,
+) -> Result<T> {
+    let operation = match format {
+        SignatureFormat::Detached => "card signing",
+        SignatureFormat::Cleartext => "card cleartext signing",
+    };
+    let card_err = match card_attempt {
+        // A successful card signature must never prompt for a passphrase,
+        // even if decoding its metadata fails.
+        Some(Ok(signed)) => return card_success(signed),
+        Some(Err(e)) => {
+            log::info!("{operation} failed ({e}), falling back to software key");
+            Some(e)
+        }
+        None => None,
+    };
+
+    if !key_info.is_secret {
+        let fp = &key_info.fingerprint;
+        let msg = match (card_err, format) {
+            (Some(e), _) => format!("no software secret key available for {fp} (card path failed: {e})"),
+            (None, SignatureFormat::Detached) => format!("no secret key available for {fp}"),
+            #[cfg(feature = "card")]
+            (None, SignatureFormat::Cleartext) => format!(
+                "inline (cleartext) signing requires a software secret key for {fp} and no matching card was found"
+            ),
+            #[cfg(not(feature = "card"))]
+            (None, SignatureFormat::Cleartext) => format!(
+                "inline (cleartext) signing requires a software secret key for {fp}; \
+                 card-only keys are not supported (build without `card` feature) \
+                 — use detached signing instead"
+            ),
+        };
+        return Err(Error::Sign(msg));
+    }
+
+    let pass = secret(SecretRequest::KeyPassphrase { key_info })?.into_passphrase()?;
+    software(&pass).map_err(|sw_err| match card_err {
+        Some(c) => Error::Sign(format!(
+            "{operation} failed: {c}; software fallback failed: {sw_err}"
+        )),
+        None => sw_err,
+    })
 }
 
 /// Sign `data`, trying a connected card first and falling back to the
@@ -278,7 +360,6 @@ impl Secret {
 ///
 /// If the key is public-only **and** there is no connected card,
 /// [`Error::Sign`] is returned.
-#[cfg(feature = "card")]
 pub fn sign_detached<F>(
     key_data: &[u8],
     key_info: &KeyInfo,
@@ -289,32 +370,8 @@ where
     F: FnMut(SecretRequest<'_>) -> Result<Secret>,
 {
     store::ensure_key_usable_for_signing(key_info)?;
-
-    // A failure to contact the PCSC service (e.g. pcscd not running, no
-    // reader drivers installed) means "no card visible", not "hard fail".
-    // Log and fall through to the software path.
-    let card_attempt: Option<Result<String>> = match find_signing_card(key_data) {
-        Ok(Some(m)) => {
-            let card_ident = m.card.ident.clone();
-            Some(
-                secret(SecretRequest::CardPin {
-                    card_ident: &card_ident,
-                    key_info,
-                })
-                .and_then(Secret::into_pin)
-                .and_then(|pin| sign_detached_on_card(key_data, data, &pin, Some(&card_ident))),
-            )
-        }
-        Ok(None) => None,
-        Err(e) => {
-            log::info!(
-                "could not enumerate smartcards ({e}); skipping card path, using software key"
-            );
-            None
-        }
-    };
-
-    sign_detached_inner(key_data, key_info, data, card_attempt, secret)
+    let card_attempt = detached::card_attempt(key_data, key_info, data, &mut secret);
+    detached::sign_detached_inner(key_data, key_info, data, card_attempt, secret)
 }
 
 /// Like [`sign_detached`] but accepts a `hash_preference` and reports the
@@ -328,7 +385,6 @@ where
 ///
 /// **Software path** honors `hash_preference` if `Some`; if `None`, the
 /// hash is auto-selected from the signing key's public params.
-#[cfg(feature = "card")]
 pub fn sign_detached_with_hash<F>(
     key_data: &[u8],
     key_info: &KeyInfo,
@@ -340,33 +396,8 @@ where
     F: FnMut(SecretRequest<'_>) -> Result<Secret>,
 {
     store::ensure_key_usable_for_signing(key_info)?;
-
-    let card_attempt: Option<Result<String>> = match find_signing_card(key_data) {
-        Ok(Some(m)) => {
-            let card_ident = m.card.ident.clone();
-            Some(
-                secret(SecretRequest::CardPin {
-                    card_ident: &card_ident,
-                    key_info,
-                })
-                .and_then(Secret::into_pin)
-                .and_then(|pin| sign_detached_on_card(key_data, data, &pin, Some(&card_ident))),
-            )
-        }
-        Ok(None) => None,
-        Err(e) => {
-            log::info!(
-                "could not enumerate smartcards ({e}); skipping card path, using software key"
-            );
-            None
-        }
-    };
-
-    if hash_preference.is_some() && card_attempt.as_ref().is_some_and(|r| r.is_ok()) {
-        log::info!("hash preference ignored on card-backed sign; the card chose its own digest");
-    }
-
-    sign_detached_inner_with_hash(
+    let card_attempt = detached::card_attempt(key_data, key_info, data, &mut secret);
+    detached::sign_detached_inner_with_hash(
         key_data,
         key_info,
         data,
@@ -374,46 +405,6 @@ where
         card_attempt,
         secret,
     )
-}
-
-/// Software-only [`sign_detached_with_hash`] variant (no card support).
-#[cfg(not(feature = "card"))]
-pub fn sign_detached_with_hash<F>(
-    key_data: &[u8],
-    key_info: &KeyInfo,
-    data: &[u8],
-    hash_preference: Option<HashAlgorithm>,
-    mut secret: F,
-) -> Result<DetachedSignResult>
-where
-    F: FnMut(SecretRequest<'_>) -> Result<Secret>,
-{
-    store::ensure_key_usable_for_signing(key_info)?;
-
-    if !key_info.is_secret {
-        return Err(Error::Sign(format!(
-            "no secret key available for {}",
-            key_info.fingerprint
-        )));
-    }
-    let pass = match secret(SecretRequest::KeyPassphrase { key_info })? {
-        Secret::Passphrase(p) => p,
-        Secret::Pin(_) => {
-            return Err(Error::Sign(
-                "closure returned a PIN, but a key passphrase was requested".into(),
-            ))
-        }
-    };
-    // Route through the keyed helper so the empty-passphrase guard fires
-    // here too; calling `wecanencrypt::sign_bytes_detached_with_hash`
-    // directly would let an empty passphrase reach the backend, diverging
-    // from the card build's software-fallback path.
-    let out = sign_detached_with_key_and_hash(key_data, data, &pass, hash_preference)?;
-    Ok(DetachedSignResult {
-        armored: out.armored,
-        backend: SignBackend::Software,
-        hash_algorithm: out.hash_algorithm,
-    })
 }
 
 /// Sign `data` as a cleartext-signed message, trying a connected card
@@ -427,7 +418,6 @@ where
 ///
 /// Returns the cleartext-signed message bytes plus the backend that
 /// produced the signature.
-#[cfg(feature = "card")]
 pub fn sign_cleartext<F>(
     key_data: &[u8],
     key_info: &KeyInfo,
@@ -438,262 +428,144 @@ where
     F: FnMut(SecretRequest<'_>) -> Result<Secret>,
 {
     store::ensure_key_usable_for_signing(key_info)?;
+    #[cfg(feature = "card")]
+    let card_attempt = try_card(key_data, key_info, &mut secret, |pin, ident| {
+        sign_cleartext_on_card(key_data, data, pin, Some(ident))
+    });
+    #[cfg(not(feature = "card"))]
+    let card_attempt = None;
 
-    let card_attempt: Option<Result<Vec<u8>>> = match find_signing_card(key_data) {
-        Ok(Some(m)) => {
-            let card_ident = m.card.ident.clone();
-            Some(
-                secret(SecretRequest::CardPin {
-                    card_ident: &card_ident,
-                    key_info,
-                })
-                .and_then(Secret::into_pin)
-                .and_then(|pin| sign_cleartext_on_card(key_data, data, &pin, Some(&card_ident))),
-            )
+    sign_with_fallback(
+        key_info,
+        SignatureFormat::Cleartext,
+        card_attempt,
+        &mut secret,
+        |signed| Ok((signed, SignBackend::Card)),
+        |pass| {
+            Ok((
+                sign_cleartext_with_key(key_data, data, pass)?,
+                SignBackend::Software,
+            ))
+        },
+    )
+}
+
+// Keep the existing injected-card entry points available to card callers.
+#[cfg(feature = "card")]
+#[doc(hidden)]
+pub use detached::{sign_detached_inner, sign_detached_inner_with_hash};
+
+mod detached {
+    use super::*;
+
+    pub(super) fn card_attempt(
+        key_data: &[u8],
+        key_info: &KeyInfo,
+        data: &[u8],
+        secret: &mut impl FnMut(SecretRequest<'_>) -> Result<Secret>,
+    ) -> Option<Result<String>> {
+        #[cfg(feature = "card")]
+        {
+            try_card(key_data, key_info, secret, |pin, ident| {
+                sign_detached_on_card(key_data, data, pin, Some(ident))
+            })
         }
-        Ok(None) => None,
-        Err(e) => {
-            log::info!(
-                "could not enumerate smartcards ({e}); skipping card path, using software key"
-            );
+        #[cfg(not(feature = "card"))]
+        {
+            let _ = (key_data, key_info, data, secret);
             None
         }
-    };
-
-    let card_err: Option<Error> = match card_attempt {
-        Some(Ok(signed)) => return Ok((signed, SignBackend::Card)),
-        Some(Err(e)) => {
-            log::info!("card cleartext signing failed ({e}), falling back to software key");
-            Some(e)
-        }
-        None => None,
-    };
-
-    if !key_info.is_secret {
-        let msg = match card_err {
-            Some(e) => format!(
-                "no software secret key available for {} (card path failed: {e})",
-                key_info.fingerprint
-            ),
-            None => format!(
-                "inline (cleartext) signing requires a software secret key for {} \
-                 and no matching card was found",
-                key_info.fingerprint
-            ),
-        };
-        return Err(Error::Sign(msg));
     }
 
-    let pass = match secret(SecretRequest::KeyPassphrase { key_info })? {
-        Secret::Passphrase(p) => p,
-        Secret::Pin(_) => {
-            return Err(Error::Sign(
-                "closure returned a PIN, but a key passphrase was requested".into(),
-            ))
-        }
-    };
-    match sign_cleartext_with_key(key_data, data, &pass) {
-        Ok(signed) => Ok((signed, SignBackend::Software)),
-        Err(sw_err) => match card_err {
-            Some(c) => Err(Error::Sign(format!(
-                "card cleartext signing failed: {c}; software fallback failed: {sw_err}"
-            ))),
-            None => Err(sw_err),
-        },
-    }
-}
-
-/// Software-only [`sign_cleartext`] variant (no card support).
-#[cfg(not(feature = "card"))]
-pub fn sign_cleartext<F>(
-    key_data: &[u8],
-    key_info: &KeyInfo,
-    data: &[u8],
-    mut secret: F,
-) -> Result<(Vec<u8>, SignBackend)>
-where
-    F: FnMut(SecretRequest<'_>) -> Result<Secret>,
-{
-    store::ensure_key_usable_for_signing(key_info)?;
-
-    if !key_info.is_secret {
-        return Err(Error::Sign(format!(
-            "inline (cleartext) signing requires a software secret key for {}; \
-             card-only keys are not supported (build without `card` feature) \
-             — use detached signing instead",
-            key_info.fingerprint
-        )));
+    /// Testable core of [`sign_detached`] that accepts injected card-path
+    /// outcomes. Exists so CI (which has no hardware) can exercise the
+    /// card→software fallback logic.
+    ///
+    /// `card_attempt`:
+    /// - `None`: no card matched (software-only flow).
+    /// - `Some(Ok(sig))`: card path succeeded, return `sig` with `Card` backend.
+    /// - `Some(Err(e))`: card path failed, fall back to software.
+    pub fn sign_detached_inner<F>(
+        key_data: &[u8],
+        key_info: &KeyInfo,
+        data: &[u8],
+        card_attempt: Option<Result<String>>,
+        secret: F,
+    ) -> Result<(String, SignBackend)>
+    where
+        F: FnMut(SecretRequest<'_>) -> Result<Secret>,
+    {
+        sign_with_fallback(
+            key_info,
+            SignatureFormat::Detached,
+            card_attempt,
+            secret,
+            |sig| Ok((sig, SignBackend::Card)),
+            |pass| {
+                Ok((
+                    sign_detached_with_key(key_data, data, pass)?,
+                    SignBackend::Software,
+                ))
+            },
+        )
     }
 
-    let pass = match secret(SecretRequest::KeyPassphrase { key_info })? {
-        Secret::Passphrase(p) => p,
-        Secret::Pin(_) => {
-            return Err(Error::Sign(
-                "closure returned a PIN, but a key passphrase was requested".into(),
-            ))
-        }
-    };
-    let signed = sign_cleartext_with_key(key_data, data, &pass)?;
-    Ok((signed, SignBackend::Software))
-}
-
-/// Software-only [`sign_detached`] variant (no card support).
-#[cfg(not(feature = "card"))]
-pub fn sign_detached<F>(
-    key_data: &[u8],
-    key_info: &KeyInfo,
-    data: &[u8],
-    mut secret: F,
-) -> Result<(String, SignBackend)>
-where
-    F: FnMut(SecretRequest<'_>) -> Result<Secret>,
-{
-    store::ensure_key_usable_for_signing(key_info)?;
-
-    if !key_info.is_secret {
-        return Err(Error::Sign(format!(
-            "no secret key available for {}",
-            key_info.fingerprint
-        )));
-    }
-    let pass = match secret(SecretRequest::KeyPassphrase { key_info })? {
-        Secret::Passphrase(p) => p,
-        Secret::Pin(_) => {
-            return Err(Error::Sign(
-                "closure returned a PIN, but a key passphrase was requested".into(),
-            ))
-        }
-    };
-    let sig = sign_detached_with_key(key_data, data, &pass)?;
-    Ok((sig, SignBackend::Software))
-}
-
-/// Testable core of [`sign_detached`] that accepts injected card-path
-/// outcomes. Exists so CI (which has no hardware) can exercise the
-/// card→software fallback logic.
-///
-/// `card_attempt`:
-/// - `None`: no card matched (software-only flow).
-/// - `Some(Ok(sig))`: card path succeeded, return `sig` with `Card` backend.
-/// - `Some(Err(e))`: card path failed, fall back to software.
-#[cfg(feature = "card")]
-#[doc(hidden)]
-pub fn sign_detached_inner<F>(
-    key_data: &[u8],
-    key_info: &KeyInfo,
-    data: &[u8],
-    card_attempt: Option<Result<String>>,
-    mut secret: F,
-) -> Result<(String, SignBackend)>
-where
-    F: FnMut(SecretRequest<'_>) -> Result<Secret>,
-{
-    let card_err: Option<Error> = match card_attempt {
-        Some(Ok(sig)) => return Ok((sig, SignBackend::Card)),
-        Some(Err(e)) => {
-            log::info!("card signing failed ({e}), falling back to software key");
-            Some(e)
-        }
-        None => None,
-    };
-
-    if !key_info.is_secret {
-        let msg = match card_err {
-            Some(e) => format!(
-                "no software secret key available for {} (card path failed: {e})",
-                key_info.fingerprint
-            ),
-            None => format!("no secret key available for {}", key_info.fingerprint),
-        };
-        return Err(Error::Sign(msg));
-    }
-
-    let pass = secret(SecretRequest::KeyPassphrase { key_info })?.into_passphrase()?;
-    match sign_detached_with_key(key_data, data, &pass) {
-        Ok(sig) => Ok((sig, SignBackend::Software)),
-        Err(sw_err) => match card_err {
-            Some(c) => Err(Error::Sign(format!(
-                "card signing failed: {c}; software fallback failed: {sw_err}"
-            ))),
-            None => Err(sw_err),
-        },
-    }
-}
-
-/// Hash-aware variant of [`sign_detached_inner`]. Card path returns
-/// whatever hash the card chose (parsed back out of the signature
-/// packet); software path honors `hash_preference`.
-#[cfg(feature = "card")]
-#[doc(hidden)]
-pub fn sign_detached_inner_with_hash<F>(
-    key_data: &[u8],
-    key_info: &KeyInfo,
-    data: &[u8],
-    hash_preference: Option<HashAlgorithm>,
-    card_attempt: Option<Result<String>>,
-    mut secret: F,
-) -> Result<DetachedSignResult>
-where
-    F: FnMut(SecretRequest<'_>) -> Result<Secret>,
-{
-    let card_err: Option<Error> = match card_attempt {
-        Some(Ok(sig)) => {
-            let hash_algorithm = hash_algorithm_of_armored_sig(sig.as_bytes())?;
-            return Ok(DetachedSignResult {
-                armored: sig,
-                backend: SignBackend::Card,
-                hash_algorithm,
-            });
-        }
-        Some(Err(e)) => {
-            log::info!("card signing failed ({e}), falling back to software key");
-            Some(e)
-        }
-        None => None,
-    };
-
-    if !key_info.is_secret {
-        let msg = match card_err {
-            Some(e) => format!(
-                "no software secret key available for {} (card path failed: {e})",
-                key_info.fingerprint
-            ),
-            None => format!("no secret key available for {}", key_info.fingerprint),
-        };
-        return Err(Error::Sign(msg));
-    }
-
-    let pass = secret(SecretRequest::KeyPassphrase { key_info })?.into_passphrase()?;
-    match sign_detached_with_key_and_hash(key_data, data, &pass, hash_preference) {
-        Ok(out) => Ok(DetachedSignResult {
-            armored: out.armored,
-            backend: SignBackend::Software,
-            hash_algorithm: out.hash_algorithm,
-        }),
-        Err(sw_err) => match card_err {
-            Some(c) => Err(Error::Sign(format!(
-                "card signing failed: {c}; software fallback failed: {sw_err}"
-            ))),
-            None => Err(sw_err),
-        },
+    /// Hash-aware variant of [`sign_detached_inner`]. Card path returns
+    /// whatever hash the card chose (parsed back out of the signature
+    /// packet); software path honors `hash_preference`.
+    pub fn sign_detached_inner_with_hash<F>(
+        key_data: &[u8],
+        key_info: &KeyInfo,
+        data: &[u8],
+        hash_preference: Option<HashAlgorithm>,
+        card_attempt: Option<Result<String>>,
+        secret: F,
+    ) -> Result<DetachedSignResult>
+    where
+        F: FnMut(SecretRequest<'_>) -> Result<Secret>,
+    {
+        sign_with_fallback(
+            key_info,
+            SignatureFormat::Detached,
+            card_attempt,
+            secret,
+            |sig| {
+                if hash_preference.is_some() {
+                    log::info!("hash preference ignored on card-backed sign; the card chose its own digest");
+                }
+                Ok(DetachedSignResult {
+                    hash_algorithm: hash_algorithm_of_armored_sig(sig.as_bytes())?,
+                    armored: sig,
+                    backend: SignBackend::Card,
+                })
+            },
+            |pass| {
+                let out = sign_detached_with_key_and_hash(key_data, data, pass, hash_preference)?;
+                Ok(DetachedSignResult {
+                    armored: out.armored,
+                    backend: SignBackend::Software,
+                    hash_algorithm: out.hash_algorithm,
+                })
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jiff::{SignedDuration, Timestamp};
-    use wecanencrypt::{
-        create_key, create_key_simple, parse_key_bytes, revoke_key, CipherSuite, SubkeyFlags,
-    };
+    use crate::test_support::{alice_key, key_with_expired_subkeys, pw};
+    use wecanencrypt::{parse_key_bytes, revoke_key};
 
-    fn pw(s: &str) -> Passphrase {
-        Passphrase::new(s.to_string())
+    fn signing_key() -> (crate::GeneratedKey, KeyInfo) {
+        let key = alice_key("pw");
+        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        (key, info)
     }
 
     #[test]
     fn sign_and_verify_software() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         let sig = sign_detached_with_key(&key.secret_key, b"hello", &pw("pw")).unwrap();
         assert!(sig.contains("BEGIN PGP SIGNATURE"));
 
@@ -711,8 +583,7 @@ mod tests {
 
     #[test]
     fn sign_detached_uses_software_backend_without_card() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         let (sig, backend) = sign_detached(&key.secret_key, &info, b"hello", |req| match req {
             SecretRequest::KeyPassphrase { .. } => Ok(Secret::Passphrase(pw("pw"))),
@@ -725,7 +596,7 @@ mod tests {
 
     #[test]
     fn sign_detached_rejects_revoked_key() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         let revoked = revoke_key(&key.secret_key, "pw").unwrap();
         let info = parse_key_bytes(&revoked, true).unwrap();
 
@@ -738,20 +609,7 @@ mod tests {
 
     #[test]
     fn sign_detached_rejects_expired_key() {
-        let creation_time = Timestamp::now() - SignedDuration::from_hours(3 * 24);
-        let expiry = Timestamp::now() - SignedDuration::from_hours(24);
-        let key = create_key(
-            "pw",
-            &["Alice <alice@example.com>"],
-            CipherSuite::Cv25519,
-            Some(creation_time),
-            Some(expiry),
-            Some(expiry),
-            SubkeyFlags::all(),
-            false,
-            true,
-        )
-        .unwrap();
+        let key = key_with_expired_subkeys("pw", true);
         let info = parse_key_bytes(&key.secret_key, true).unwrap();
 
         let err = sign_detached(&key.secret_key, &info, b"hello", |_| {
@@ -764,8 +622,7 @@ mod tests {
     #[cfg(feature = "card")]
     #[test]
     fn card_failure_falls_back_to_software() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         let card_attempt = Some(Err::<String, _>(Error::Card("wrong PIN".into())));
         let (sig, backend) = sign_detached_inner(
@@ -788,8 +645,7 @@ mod tests {
     #[cfg(feature = "card")]
     #[test]
     fn card_failure_and_software_failure_report_both() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         let card_attempt = Some(Err::<String, _>(Error::Card("wrong PIN".into())));
         let err = sign_detached_inner(&key.secret_key, &info, b"hello", card_attempt, |_| {
@@ -804,7 +660,7 @@ mod tests {
     #[cfg(feature = "card")]
     #[test]
     fn card_failure_no_secret_reports_card_error() {
-        let alice = create_key_simple("pw", &["Alice <a@e.com>"]).unwrap();
+        let alice = alice_key("pw");
         let info = parse_key_bytes(alice.public_key.as_bytes(), true).unwrap();
         assert!(!info.is_secret);
 
@@ -822,21 +678,6 @@ mod tests {
         assert!(msg.contains("card path failed"));
     }
 
-    #[cfg(feature = "card")]
-    #[test]
-    fn closure_returning_wrong_secret_type_errors() {
-        let key = create_key_simple("pw", &["Alice <a@e.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
-
-        // No card attempt → software path. Closure returns a PIN instead
-        // of a passphrase — must be rejected.
-        let err = sign_detached_inner(&key.secret_key, &info, b"hello", None, |_| {
-            Ok(Secret::Pin(Pin::new(b"12345678".to_vec())))
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("PIN"));
-    }
-
     /// PCSC unavailable (pcscd not running, no reader) must degrade to
     /// the software path, not hard-fail the sign. Regression guard for
     /// the tumpa-cli CI failure where `Failed to create a pcsc smartcard
@@ -844,8 +685,7 @@ mod tests {
     #[cfg(feature = "card")]
     #[test]
     fn pcsc_error_falls_back_to_software() {
-        let key = create_key_simple("pw", &["Alice <a@e.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         // Simulate the shape of the CI error: card_attempt is `None`
         // because the outer `sign_detached` converted the PCSC error
@@ -865,8 +705,7 @@ mod tests {
 
     #[test]
     fn cleartext_sign_and_verify_software() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         let (signed, backend) =
             sign_cleartext(&key.secret_key, &info, b"hello\n", |req| match req {
@@ -892,7 +731,7 @@ mod tests {
 
     #[test]
     fn cleartext_sign_rejects_public_only_key() {
-        let key = create_key_simple("pw", &["Alice <a@e.com>"]).unwrap();
+        let key = alice_key("pw");
         let info = parse_key_bytes(key.public_key.as_bytes(), true).unwrap();
         assert!(!info.is_secret);
 
@@ -904,49 +743,9 @@ mod tests {
         assert!(msg.contains("inline (cleartext) signing requires a software secret key"));
     }
 
-    /// PCSC unavailable / no matching card on a host that has the `card`
-    /// feature compiled in must still produce a software-backed cleartext
-    /// signature when the keystore has the secret material. Mirrors
-    /// `pcsc_error_falls_back_to_software` for the detached path.
-    #[cfg(feature = "card")]
-    #[test]
-    fn cleartext_sign_falls_back_to_software_when_no_card() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
-
-        // No card connected on CI → `find_signing_card` returns `None`
-        // and the closure is invoked once for `KeyPassphrase` only.
-        let (signed, backend) =
-            sign_cleartext(&key.secret_key, &info, b"hello\n", |req| match req {
-                SecretRequest::KeyPassphrase { .. } => Ok(Secret::Passphrase(pw("pw"))),
-                SecretRequest::CardPin { .. } => {
-                    panic!("card path should be skipped when no card is connected")
-                }
-            })
-            .unwrap();
-
-        assert_eq!(backend, SignBackend::Software);
-        let signed_str = std::str::from_utf8(&signed).unwrap();
-        assert!(signed_str.contains("-----BEGIN PGP SIGNED MESSAGE-----"));
-        let verified = wecanencrypt::verify_bytes(key.public_key.as_bytes(), &signed).unwrap();
-        assert!(verified);
-    }
-
-    #[test]
-    fn cleartext_sign_rejects_pin_secret() {
-        let key = create_key_simple("pw", &["Alice <a@e.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
-
-        let err = sign_cleartext(&key.secret_key, &info, b"hello", |_| {
-            Ok(Secret::Pin(Pin::new(b"12345678".to_vec())))
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("PIN"));
-    }
-
     #[test]
     fn dearmor_roundtrips_to_verifiable_binary() {
-        let key = create_key_simple("pw", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("pw");
         let armored = sign_detached_with_key(&key.secret_key, b"hello", &pw("pw")).unwrap();
 
         let binary = dearmor_detached_signature(armored.as_bytes()).unwrap();
@@ -1010,8 +809,7 @@ mod tests {
 
     #[test]
     fn sign_detached_with_hash_default_software() {
-        let key = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         let result =
             sign_detached_with_hash(&key.secret_key, &info, b"hello", None, |req| match req {
@@ -1027,8 +825,7 @@ mod tests {
 
     #[test]
     fn sign_detached_with_hash_override_sha512() {
-        let key = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
-        let info = parse_key_bytes(&key.secret_key, true).unwrap();
+        let (key, info) = signing_key();
 
         let result = sign_detached_with_hash(
             &key.secret_key,
@@ -1060,9 +857,61 @@ mod tests {
     /// re-parsing.
     #[test]
     fn hash_algorithm_extraction_round_trip() {
-        let key = create_key_simple("pw", &["Alice <a@example.com>"]).unwrap();
+        let key = alice_key("pw");
         let armored = sign_detached_with_key(&key.secret_key, b"x", &pw("pw")).unwrap();
         let alg = hash_algorithm_of_armored_sig(armored.as_bytes()).unwrap();
         assert_eq!(alg, HashAlgorithm::Sha256);
+    }
+
+    #[test]
+    fn all_signing_formats_reject_empty_passphrases_and_pins() {
+        let (key, info) = signing_key();
+        for (secret, expected) in [
+            (Secret::Passphrase(pw("")), "empty passphrase"),
+            (Secret::Pin(Pin::new(vec![])), "PIN"),
+        ] {
+            let request = |_: SecretRequest<'_>| match &secret {
+                Secret::Passphrase(p) => Ok(Secret::Passphrase(p.clone())),
+                Secret::Pin(p) => Ok(Secret::Pin(p.clone())),
+            };
+            let data = &key.secret_key;
+            for err in [
+                sign_detached(data, &info, b"hello", request).unwrap_err(),
+                sign_detached_with_hash(data, &info, b"hello", None, request).unwrap_err(),
+                sign_cleartext(data, &info, b"hello", request).unwrap_err(),
+            ] {
+                assert!(matches!(err, Error::Sign(msg) if msg.contains(expected)));
+            }
+        }
+    }
+
+    #[cfg(feature = "card")]
+    #[test]
+    fn hash_preference_applies_only_to_software_fallback() {
+        let (key, info) = signing_key();
+        let data = &key.secret_key;
+        let preference = Some(HashAlgorithm::Sha512);
+        let sig = sign_detached_with_key(data, b"hello", &pw("pw")).unwrap();
+        let on_card = |sig| {
+            sign_detached_inner_with_hash(data, &info, b"hello", preference, Some(Ok(sig)), |_| {
+                panic!("card success must not request a passphrase")
+            })
+        };
+        let card = on_card(sig).unwrap();
+        assert_eq!(card.backend, SignBackend::Card);
+        assert_eq!(card.hash_algorithm, HashAlgorithm::Sha256);
+        assert!(matches!(on_card("invalid".into()), Err(Error::Sign(_))));
+
+        let fallback = sign_detached_inner_with_hash(
+            data,
+            &info,
+            b"hello",
+            preference,
+            Some(Err(Error::CardNotConnected)),
+            |_| Ok(Secret::Passphrase(pw("pw"))),
+        )
+        .unwrap();
+        assert_eq!(fallback.backend, SignBackend::Software);
+        assert_eq!(fallback.hash_algorithm, HashAlgorithm::Sha512);
     }
 }

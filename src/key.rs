@@ -122,6 +122,10 @@ pub fn import_secret(store: &KeyStore, data: &[u8]) -> Result<KeyInfo> {
             "not a secret key (import_secret rejects public-only input)".into(),
         ));
     }
+    import_parsed(store, data)
+}
+
+fn import_parsed(store: &KeyStore, data: &[u8]) -> Result<KeyInfo> {
     let fp = store
         .import_key(data)
         .map_err(|e| Error::KeyStore(format!("import_key: {e}")))?;
@@ -133,12 +137,7 @@ pub fn import_secret(store: &KeyStore, data: &[u8]) -> Result<KeyInfo> {
 /// Import either a secret or public key.
 pub fn import_any(store: &KeyStore, data: &[u8]) -> Result<KeyInfo> {
     let _info = parse_key_bytes(data, true)?;
-    let fp = store
-        .import_key(data)
-        .map_err(|e| Error::KeyStore(format!("import_key: {e}")))?;
-    store
-        .get_key_info(&fp)
-        .map_err(|e| Error::KeyStore(format!("read info after import: {e}")))
+    import_parsed(store, data)
 }
 
 /// Delete a key from the store.
@@ -171,10 +170,41 @@ pub fn export_public_for_autocrypt(
     fingerprint: &str,
     addr: &str,
 ) -> Result<Vec<u8>> {
-    let (cert_data, _) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
+    let (cert_data, _) = load_key(store, fingerprint)?;
     we_export_autocrypt(&cert_data, addr).map_err(Into::into)
+}
+
+fn load_key(store: &KeyStore, fingerprint: &str) -> Result<(Vec<u8>, KeyInfo)> {
+    store
+        .get_key(fingerprint)
+        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))
+}
+
+fn save_key(store: &KeyStore, fingerprint: &str, updated: &[u8]) -> Result<()> {
+    store
+        .update_key(fingerprint, updated)
+        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))
+}
+
+pub(crate) fn save_and_reload(
+    store: &KeyStore,
+    fingerprint: &str,
+    updated: &[u8],
+) -> Result<KeyInfo> {
+    save_key(store, fingerprint, updated)?;
+    store
+        .get_key_info(fingerprint)
+        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+}
+
+fn modify_key(
+    store: &KeyStore,
+    fingerprint: &str,
+    modify: impl FnOnce(&[u8], &KeyInfo) -> wecanencrypt::Result<Vec<u8>>,
+) -> Result<KeyInfo> {
+    let (cert_data, info) = load_key(store, fingerprint)?;
+    let updated = modify(&cert_data, &info)?;
+    save_and_reload(store, fingerprint, &updated)
 }
 
 /// Add a new UID (`"Name <email>"`) to an existing key.
@@ -184,16 +214,9 @@ pub fn add_uid(
     uid: &str,
     password: &Passphrase,
 ) -> Result<KeyInfo> {
-    let (cert_data, _) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
-    let updated = we_add_uid(&cert_data, uid, password.as_str())?;
-    store
-        .update_key(fingerprint, &updated)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-    store
-        .get_key_info(fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    modify_key(store, fingerprint, |cert, _| {
+        we_add_uid(cert, uid, password.as_str())
+    })
 }
 
 /// Revoke a UID on an existing key.
@@ -203,30 +226,16 @@ pub fn revoke_uid(
     uid: &str,
     password: &Passphrase,
 ) -> Result<KeyInfo> {
-    let (cert_data, _) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
-    let updated = we_revoke_uid(&cert_data, uid, password.as_str())?;
-    store
-        .update_key(fingerprint, &updated)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-    store
-        .get_key_info(fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    modify_key(store, fingerprint, |cert, _| {
+        we_revoke_uid(cert, uid, password.as_str())
+    })
 }
 
 /// Revoke the primary key.
 pub fn revoke(store: &KeyStore, fingerprint: &str, password: &Passphrase) -> Result<KeyInfo> {
-    let (cert_data, _) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
-    let revoked = we_revoke_key(&cert_data, password.as_str())?;
-    store
-        .update_key(fingerprint, &revoked)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-    store
-        .get_key_info(fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    modify_key(store, fingerprint, |cert, _| {
+        we_revoke_key(cert, password.as_str())
+    })
 }
 
 /// Change the passphrase protecting the secret key material.
@@ -236,14 +245,9 @@ pub fn change_password(
     old_password: &Passphrase,
     new_password: &Passphrase,
 ) -> Result<()> {
-    let (cert_data, _) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
+    let (cert_data, _) = load_key(store, fingerprint)?;
     let updated = update_password(&cert_data, old_password.as_str(), new_password.as_str())?;
-    store
-        .update_key(fingerprint, &updated)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-    Ok(())
+    save_key(store, fingerprint, &updated)
 }
 
 /// Skip revoked subkeys only for bulk renewal. Explicit selections must
@@ -263,25 +267,15 @@ pub fn update_expiry(
     expiry: Timestamp,
     password: &Passphrase,
 ) -> Result<KeyInfo> {
-    let (cert_data, info) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
-
-    let updated = update_primary_expiry(&cert_data, expiry, password.as_str())?;
-
-    let subkey_fps = bulk_expiry_fingerprints(&info);
-    let final_cert = if subkey_fps.is_empty() {
-        updated
-    } else {
-        update_subkeys_expiry(&updated, &subkey_fps, expiry, password.as_str())?
-    };
-
-    store
-        .update_key(fingerprint, &final_cert)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-    store
-        .get_key_info(fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    modify_key(store, fingerprint, |cert, info| {
+        let updated = update_primary_expiry(cert, expiry, password.as_str())?;
+        let subkey_fps = bulk_expiry_fingerprints(info);
+        if subkey_fps.is_empty() {
+            Ok(updated)
+        } else {
+            update_subkeys_expiry(&updated, &subkey_fps, expiry, password.as_str())
+        }
+    })
 }
 
 /// Update the expiry of only the specified subkeys (primary is untouched).
@@ -295,19 +289,9 @@ pub fn update_subkey_expiry(
     expiry: Timestamp,
     password: &Passphrase,
 ) -> Result<KeyInfo> {
-    let (cert_data, _) = store
-        .get_key(fingerprint)
-        .map_err(|e| Error::KeyNotFound(format!("{fingerprint}: {e}")))?;
-
-    let updated =
-        update_subkeys_expiry(&cert_data, subkey_fingerprints, expiry, password.as_str())?;
-
-    store
-        .update_key(fingerprint, &updated)
-        .map_err(|e| Error::KeyStore(format!("update_key: {e}")))?;
-    store
-        .get_key_info(fingerprint)
-        .map_err(|e| Error::KeyStore(format!("read info: {e}")))
+    modify_key(store, fingerprint, |cert, _| {
+        update_subkeys_expiry(cert, subkey_fingerprints, expiry, password.as_str())
+    })
 }
 
 /// Availability of signing / encryption / authentication capability.
@@ -355,22 +339,14 @@ pub fn available_subkeys(store: &KeyStore, fingerprint: &str) -> Result<SubkeyAv
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wecanencrypt::KeyStore;
-
-    fn in_memory_store() -> KeyStore {
-        KeyStore::open_in_memory().unwrap()
-    }
-
-    fn pw(s: &str) -> Passphrase {
-        Passphrase::new(s.to_string())
-    }
+    use crate::test_support::{alice_key, alice_store, in_memory_store, pw};
 
     #[test]
     fn bulk_expiry_skips_revoked_subkeys_but_explicit_renewal_fails() {
         use crate::revocation::test_support::{parse_secret_key, revoke_subkey};
 
         let store = in_memory_store();
-        let key = wecanencrypt::create_key_simple("", &["Alice <alice@example.com>"]).unwrap();
+        let key = alice_key("");
         let revoked = revoke_subkey(&parse_secret_key(&key.secret_key), "", 0);
         let info = import_secret(&store, &revoked).unwrap();
         let revoked_sk = info.subkeys.iter().find(|sk| sk.is_revoked).unwrap();
@@ -405,12 +381,7 @@ mod tests {
 
     #[test]
     fn generate_import_delete_roundtrip() {
-        let store = in_memory_store();
-        let params = GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        };
-        let info = generate_and_import(&store, params, &pw("pw")).unwrap();
+        let (store, info) = alice_store("pw");
         assert!(info.is_secret);
         assert_eq!(info.user_ids[0].value, "Alice <alice@example.com>");
 
@@ -420,12 +391,7 @@ mod tests {
 
     #[test]
     fn add_and_revoke_uid() {
-        let store = in_memory_store();
-        let params = GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        };
-        let info = generate_and_import(&store, params, &pw("pw")).unwrap();
+        let (store, info) = alice_store("pw");
         let fp = info.fingerprint.clone();
 
         let info = add_uid(&store, &fp, "Alice 2 <alice2@example.com>", &pw("pw")).unwrap();
@@ -442,12 +408,7 @@ mod tests {
 
     #[test]
     fn export_public_armored_works() {
-        let store = in_memory_store();
-        let params = GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        };
-        let info = generate_and_import(&store, params, &pw("pw")).unwrap();
+        let (store, info) = alice_store("pw");
 
         let armored = export_public_armored(&store, &info.fingerprint).unwrap();
         assert!(armored.contains("BEGIN PGP PUBLIC KEY BLOCK"));
@@ -458,12 +419,7 @@ mod tests {
     /// will accept the Autocrypt header.
     #[test]
     fn export_for_autocrypt_returns_parseable_binary_key() {
-        let store = in_memory_store();
-        let params = GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        };
-        let info = generate_and_import(&store, params, &pw("pw")).unwrap();
+        let (store, info) = alice_store("pw");
 
         let keydata =
             export_public_for_autocrypt(&store, &info.fingerprint, "alice@example.com").unwrap();
@@ -489,12 +445,7 @@ mod tests {
 
     #[test]
     fn change_password_works() {
-        let store = in_memory_store();
-        let params = GenerateKeyParams {
-            uids: vec!["Alice <alice@example.com>".into()],
-            ..Default::default()
-        };
-        let info = generate_and_import(&store, params, &pw("old")).unwrap();
+        let (store, info) = alice_store("old");
 
         change_password(&store, &info.fingerprint, &pw("old"), &pw("new")).unwrap();
         // Confirm new password now works by issuing another operation
@@ -505,5 +456,37 @@ mod tests {
             &pw("new"),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn failed_modification_preserves_key_and_revocation_reloads_metadata() {
+        let (store, info) = alice_store("pw");
+        let fp = &info.fingerprint;
+        let before = store.export_key(fp).unwrap();
+        assert!(add_uid(&store, fp, "Other <other@example.com>", &pw("wrong")).is_err());
+        assert_eq!(store.export_key(fp).unwrap(), before);
+        assert!(matches!(
+            revoke(&store, "DEADBEEF", &pw("pw")),
+            Err(Error::KeyNotFound(_))
+        ));
+        let revoked = revoke(&store, fp, &pw("pw")).unwrap();
+        assert!(revoked.is_revoked);
+        assert!(store.get_key_info(fp).unwrap().is_revoked);
+    }
+
+    #[test]
+    fn secret_import_rejects_public_input_without_writing() {
+        let store = in_memory_store();
+        let key = alice_key("");
+        let public = key.public_key.as_bytes();
+        assert!(matches!(
+            import_secret(&store, public),
+            Err(Error::InvalidInput(_))
+        ));
+        assert!(store
+            .search_by_email("alice@example.com")
+            .unwrap()
+            .is_empty());
+        assert!(!import_any(&store, public).unwrap().is_secret);
     }
 }
