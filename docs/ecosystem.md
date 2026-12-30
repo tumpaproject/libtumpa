@@ -1,13 +1,16 @@
 # OpenPGP dependency compatibility
 
-libtumpa 0.5.2 uses wecanencrypt 0.20 with its `keystore` and `pqc` features
-in every build. The `card` and `card-mobile` features select transports
-independently of software key support.
+libtumpa 0.5.3 uses wecanencrypt 0.20.1 or later with its `keystore` and
+`pqc` features in every build. The `card` and `card-mobile` features select
+transports independently of software key support.
 
 Keep the direct pgp dependency aligned with wecanencrypt. Both now use
 pgp 0.23.1, so signature parsing and verification share the same packet
 types. The revocation tests use rand 0.10 and pass a mutable RNG to
 `SignatureConfig::from_key`.
+
+Signature verification needs `verify_bytes_detached_signer`, which
+wecanencrypt added in 0.20.1.
 
 ## Dependency check on 2026-12-29
 

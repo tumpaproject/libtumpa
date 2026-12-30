@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.3] - 2026-12-30
+
+### Changed
+
+- Upgrade wecanencrypt from 0.20.0 to 0.20.1. Its `get_ssh_pubkey` now
+  returns an error if the comment contains control characters.
+
+### Security
+
+- Report the fingerprint of the key that verified a signature.
+  `verify_detached` and `verify_inline` previously copied the first
+  fingerprint named inside the signature, so a signer whose key was in the
+  keystore could claim the fingerprint of a key that was not.
+- Apply the same checks in `verify_inline` as in `verify_detached`. Expired
+  and future-dated signatures, and signatures from subkeys that may not
+  sign or lack a valid back-signature, are now `Bad`.
+- Remove control characters from user IDs in `describe::format_key_info`,
+  and from unknown key identifiers in `KeyNotFound` errors.
+- `sanitize_uid_for_status` also removes Unicode line and paragraph
+  separators and bidirectional embedding, override and isolate characters.
+
 ## [0.5.2] - 2026-12-29
 
 ### Changed

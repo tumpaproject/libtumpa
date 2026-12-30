@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "libtumpa"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "card-backend",
@@ -3346,9 +3346,9 @@ dependencies = [
 
 [[package]]
 name = "wecanencrypt"
-version = "0.20.0"
+version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "58d87a9e1d9e382e644c84a5147ea7a44e161644d5dfaf3f303a6f4bb9a55c92"
+checksum = "0cf7cab4cf1871c9dc1d0649816c8d6b708b5652a72e4931ff9f76778f7c09ba"
 dependencies = [
  "anyhow",
  "base64",

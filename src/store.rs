@@ -267,7 +267,7 @@ fn resolve_by_key_material_id(store: &KeyStore, id: &str) -> Result<(Vec<u8>, Ke
         }
     }
 
-    Err(Error::KeyNotFound(id.to_string()))
+    Err(Error::KeyNotFound(sanitize_for_error(id)))
 }
 
 /// Resolve an encryption recipient ID (fingerprint, key ID, subkey
@@ -369,15 +369,20 @@ fn sanitized_primary_uid(key_info: &KeyInfo) -> String {
     sanitize_for_error(raw)
 }
 
-/// Strip ASCII/Unicode control characters from `s` before embedding it in
-/// an error message.
+/// Strip ASCII/Unicode control characters, line and paragraph separators,
+/// and bidirectional formatting controls from `s` before embedding it in
+/// output or an error message.
 ///
-/// Both raw OpenPGP UIDs and user-supplied email arguments may contain
+/// Both raw OpenPGP UIDs and user-supplied key identifiers may contain
 /// newlines and other control characters. Embedding them unsanitized
 /// would let attackers inject extra lines into log files, terminal
 /// output, or status streams of any caller that prints our errors.
 pub(crate) fn sanitize_for_error(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars()
+        .filter(|c| {
+            !c.is_control() && !matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 /// Extract the issuer fingerprint or key ID from a parsed signature config.
@@ -826,6 +831,16 @@ mod tests {
                 assert!(!msg.contains('\r'), "email arg \\r survived: {msg:?}");
             }
             other => panic!("expected KeyNotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_key_id_error_strips_control_chars() {
+        let store = in_memory_store();
+        let id = "x\n[GNUPG:] SIG_CREATED D";
+        for result in [resolve_signer(&store, id), resolve_recipient(&store, id)] {
+            let message = result.unwrap_err().to_string();
+            assert!(!message.contains('\n'), "got: {message:?}");
         }
     }
 
