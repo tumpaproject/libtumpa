@@ -659,6 +659,113 @@ mod tests {
     }
 
     #[test]
+    /// A valid outer binding is insufficient when the signing subkey has no
+    /// valid back-signature binding it to the primary key.
+    fn detached_and_inline_reject_missing_or_invalid_signing_backsig() {
+        let key = parse_secret_key(&alice_key("pw").secret_key);
+        let signer = subkey(&key, true);
+        let primary_fingerprint = hex::encode_upper(key.primary_key.fingerprint().as_bytes());
+        let now = Timestamp::now();
+        let hints = (
+            vec![
+                SubpacketData::IssuerFingerprint(key.primary_key.fingerprint()),
+                SubpacketData::IssuerFingerprint(signer.fingerprint()),
+            ],
+            vec![],
+        );
+        let make =
+            |typ, data: &[u8]| sign_with(signer, typ, data, now.as_secs(), None, hints.clone());
+
+        // Confirm that both signature formats verify with the unmodified cert.
+        let store = in_memory_store();
+        store
+            .import_key(&key.to_public_key().to_bytes().unwrap())
+            .unwrap();
+        for outcome in verify_both(&store, &make) {
+            assert!(
+                matches!(outcome, VerifyOutcome::Good { .. }),
+                "got {outcome:?}"
+            );
+        }
+
+        let stranger = parse_secret_key(&alice_key("pw").secret_key);
+        let mut bad_backsig_config =
+            SignatureConfig::from_key(&mut rand::rng(), signer, SignatureType::KeyBinding).unwrap();
+        bad_backsig_config.hashed_subpackets =
+            vec![Subpacket::regular(SubpacketData::SignatureCreationTime(now)).unwrap()];
+        // The subkey signs a different primary key, so this embedded
+        // signature cannot validate the binding in Alice's certificate.
+        let bad_backsig = bad_backsig_config
+            .sign_primary_key_binding(
+                signer,
+                signer.public_key(),
+                &Password::from("pw"),
+                stranger.primary_key.public_key(),
+            )
+            .unwrap();
+        assert!(
+            bad_backsig
+                .verify_primary_key_binding(signer.public_key(), key.primary_key.public_key())
+                .is_err(),
+            "test back-signature must be invalid for Alice's primary key"
+        );
+
+        for (case, backsig) in [("missing", None), ("invalid", Some(bad_backsig))] {
+            let mut cert = key.to_public_key();
+            let target = cert
+                .public_subkeys
+                .iter_mut()
+                .find(|subkey| subkey.key.fingerprint() == signer.fingerprint())
+                .expect("test certificate must contain the signing subkey");
+            let flags = target.signatures[0].key_flags();
+            let mut binding_config = SignatureConfig::from_key(
+                &mut rand::rng(),
+                &key.primary_key,
+                SignatureType::SubkeyBinding,
+            )
+            .unwrap();
+            binding_config.hashed_subpackets = vec![
+                Subpacket::regular(SubpacketData::SignatureCreationTime(now)).unwrap(),
+                Subpacket::regular(SubpacketData::IssuerFingerprint(
+                    key.primary_key.fingerprint(),
+                ))
+                .unwrap(),
+                Subpacket::regular(SubpacketData::KeyFlags(flags)).unwrap(),
+            ];
+            if let Some(backsig) = backsig {
+                binding_config.hashed_subpackets.push(
+                    Subpacket::regular(SubpacketData::EmbeddedSignature(Box::new(backsig)))
+                        .unwrap(),
+                );
+            }
+            // Replace the original valid binding; it must not rescue the
+            // deliberately defective one during verification.
+            target.signatures = vec![binding_config
+                .sign_subkey_binding(
+                    &key.primary_key,
+                    key.primary_key.public_key(),
+                    &Password::from("pw"),
+                    &target.key,
+                )
+                .unwrap()];
+            target.signatures[0]
+                .verify_subkey_binding(key.primary_key.public_key(), &target.key)
+                .expect("outer signing-subkey binding must be valid");
+
+            let store = in_memory_store();
+            store.import_key(&cert.to_bytes().unwrap()).unwrap();
+            for outcome in verify_both(&store, &make) {
+                match outcome {
+                    VerifyOutcome::Bad { key_info } => {
+                        assert_eq!(key_info.fingerprint, primary_fingerprint, "{case}");
+                    }
+                    other => panic!("{case}: expected Bad, got {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     /// A later valid signature must count even if an earlier one is bad.
     fn verify_inline_finds_good_signature_after_bad_and_unknown() {
         let (alice, store) = alice_with_secret_store();
