@@ -19,17 +19,23 @@
 //! `"Attacker <x@y>\n[GNUPG:] VALIDSIG <fake-fingerprint>"` would, if
 //! written unsanitized into git's GPG status stream, convince git the
 //! signature was trusted under a different fingerprint.
+//!
+//! # Signer identity
+//!
+//! Issuer subpackets in a signature are hints chosen by whoever created or
+//! modified it. They are used only to find a candidate certificate. The
+//! reported fingerprint always belongs to the key that verified the
+//! signature.
 
 use std::io::Cursor;
 
-use pgp::composed::{
-    CleartextSignedMessage, Deserializable, DetachedSignature, SignedPublicKey, SignedSecretKey,
-};
-use pgp::types::KeyDetails;
+use pgp::composed::{CleartextSignedMessage, Deserializable, DetachedSignature};
+use pgp::packet::Signature;
+use pgp::ser::Serialize;
 use wecanencrypt::{KeyInfo, KeyStore};
 
 use crate::error::{Error, Result};
-use crate::revocation::{issuer_matches_key, signer_is_revoked};
+use crate::revocation::signer_is_revoked;
 use crate::store;
 
 /// Outcome of verifying a detached signature.
@@ -43,7 +49,8 @@ pub enum VerifyOutcome {
     /// is valid.
     Good {
         key_info: KeyInfo,
-        /// Verifier fingerprint taken from the signature (may be subkey FP).
+        /// Uppercase fingerprint of the primary key or subkey that verified
+        /// the signature. Never taken from the signature's issuer hints.
         verifier_fingerprint: String,
     },
     /// Signer was found but the signature is invalid.
@@ -57,6 +64,10 @@ pub enum VerifyOutcome {
 
 /// Strip control characters from an OpenPGP UID before emitting it into
 /// line-based output (`[GNUPG:]` status lines, shell output, IPC, logs).
+///
+/// Also strips the Unicode line and paragraph separators, which some
+/// programs treat as line breaks, and the bidirectional embedding, override
+/// and isolate characters, which can make text display in a misleading order.
 ///
 /// See the [module docs](self) for the attack this prevents.
 ///
@@ -72,16 +83,45 @@ pub fn sanitize_uid_for_status(uid: &str) -> String {
     store::sanitize_for_error(uid)
 }
 
-fn good_signature(key_info: KeyInfo, issuer_ids: &[String]) -> VerifyOutcome {
-    let verifier_fingerprint = issuer_ids
-        .iter()
-        .find(|id| matches!(id.len(), 40 | 64))
-        .unwrap_or(&key_info.fingerprint)
-        .to_uppercase();
-    VerifyOutcome::Good {
-        key_info,
-        verifier_fingerprint,
-    }
+/// Verify one signature against the certificate its issuer hints resolve to.
+///
+/// wecanencrypt checks revocation, the signature's lifetime, and that the key
+/// may sign. Detached and cleartext verification both use this function so
+/// that they cannot apply different rules.
+fn verify_signature(
+    store: &KeyStore,
+    signature: &Signature,
+    issuer_ids: &[String],
+    data: &[u8],
+) -> Result<VerifyOutcome> {
+    let Some((cert_data, key_info)) = store::resolve_from_issuer_ids(store, issuer_ids)? else {
+        return Ok(VerifyOutcome::UnknownKey {
+            key_id: issuer_key_id_for_display(issuer_ids),
+        });
+    };
+
+    let sig_bytes = DetachedSignature::new(signature.clone())
+        .to_bytes()
+        .map_err(|e| Error::Verify(format!("failed to serialize signature: {e}")))?;
+    let verified = wecanencrypt::verify_bytes_detached_signer(&cert_data, data, &sig_bytes)
+        .unwrap_or_else(|e| {
+            log::debug!("signature verification failed: {e}");
+            None
+        });
+
+    // Enforce the shared `Good` contract locally even though wecanencrypt
+    // also rejects revoked signing keys.
+    Ok(match verified {
+        Some(verifier_fingerprint)
+            if !signer_is_revoked(&key_info, std::slice::from_ref(&verifier_fingerprint)) =>
+        {
+            VerifyOutcome::Good {
+                key_info,
+                verifier_fingerprint,
+            }
+        }
+        _ => VerifyOutcome::Bad { key_info },
+    })
 }
 
 /// Parse a detached signature (armored or binary).
@@ -96,8 +136,8 @@ pub fn parse_detached(sig_bytes: &[u8]) -> Result<DetachedSignature> {
 /// Verify a detached signature against `data`, looking the signer up in the
 /// supplied keystore.
 ///
-/// Revoked primary keys and revoked issuer subkeys produce
-/// [`VerifyOutcome::Bad`].
+/// Revoked keys, expired or future-dated signatures, and signatures from
+/// keys that may not sign produce [`VerifyOutcome::Bad`].
 pub fn verify_detached(store: &KeyStore, data: &[u8], sig_bytes: &[u8]) -> Result<VerifyOutcome> {
     let detached = parse_detached(sig_bytes)?;
     let sig_config = detached
@@ -112,24 +152,7 @@ pub fn verify_detached(store: &KeyStore, data: &[u8], sig_bytes: &[u8]) -> Resul
         ));
     }
 
-    let lookup = store::resolve_from_issuer_ids(store, &issuer_ids)?;
-    let Some((cert_data, cert_info)) = lookup else {
-        let key_id = issuer_key_id_for_display(&issuer_ids);
-        return Ok(VerifyOutcome::UnknownKey { key_id });
-    };
-
-    // Enforce the shared `Good` contract locally even though the underlying
-    // detached verifier also rejects revoked signing keys.
-    let valid = !signer_is_revoked(&cert_info, &issuer_ids)
-        && wecanencrypt::verify_bytes_detached(&cert_data, data, sig_bytes).unwrap_or(false);
-
-    if valid {
-        Ok(good_signature(cert_info, &issuer_ids))
-    } else {
-        Ok(VerifyOutcome::Bad {
-            key_info: cert_info,
-        })
-    }
+    verify_signature(store, &detached.signature, &issuer_ids, data)
 }
 
 /// Verify a cleartext-signed (`-----BEGIN PGP SIGNED MESSAGE-----`) message
@@ -147,8 +170,9 @@ pub fn verify_detached(store: &KeyStore, data: &[u8], sig_bytes: &[u8]) -> Resul
 /// signature was either by an unknown signer or failed to verify do we
 /// return [`VerifyOutcome::Bad`] (preferred) or
 /// [`VerifyOutcome::UnknownKey`] (if no signer was resolvable at all).
-/// A signature from a revoked primary key or revoked issuer subkey is treated
-/// as [`VerifyOutcome::Bad`], even when its signature bytes are valid.
+/// Each signature must pass the same checks as in [`verify_detached`]. For
+/// example, a signature from a revoked key or an authentication-only subkey
+/// is [`VerifyOutcome::Bad`], even when its signature bytes are valid.
 pub fn verify_inline(store: &KeyStore, signed_message: &[u8]) -> Result<VerifyOutcome> {
     let text = std::str::from_utf8(signed_message)
         .map_err(|_| Error::Verify("cleartext-signed message must be valid UTF-8".into()))?;
@@ -186,30 +210,14 @@ pub fn verify_inline(store: &KeyStore, signed_message: &[u8]) -> Result<VerifyOu
         }
         saw_issuer = true;
 
-        let lookup = store::resolve_from_issuer_ids(store, &issuer_ids)?;
-        let Some((cert_data, cert_info)) = lookup else {
-            if first_unknown_key_id.is_none() {
-                first_unknown_key_id = Some(issuer_key_id_for_display(&issuer_ids));
+        match verify_signature(store, sig, &issuer_ids, normalized_text.as_bytes())? {
+            good @ VerifyOutcome::Good { .. } => return Ok(good),
+            VerifyOutcome::Bad { key_info } => {
+                first_bad.get_or_insert(key_info);
             }
-            continue;
-        };
-
-        // Raw signature verification below does not enforce key revocation.
-        // Reject the resolved signer before cryptographic success can become
-        // a trusted `Good` outcome.
-        if signer_is_revoked(&cert_info, &issuer_ids) {
-            if first_bad.is_none() {
-                first_bad = Some(cert_info);
+            VerifyOutcome::UnknownKey { key_id } => {
+                first_unknown_key_id.get_or_insert(key_id);
             }
-            continue;
-        }
-
-        let cert = parse_verifying_cert(&cert_data)?;
-        if verify_signature_with_cert(&cert, &issuer_ids, sig, normalized_text.as_bytes()) {
-            return Ok(good_signature(cert_info, &issuer_ids));
-        }
-        if first_bad.is_none() {
-            first_bad = Some(cert_info);
         }
     }
 
@@ -246,55 +254,16 @@ fn issuer_key_id_for_display(issuer_ids: &[String]) -> String {
         .unwrap_or_default()
 }
 
-/// Parse a stored cert into a `SignedPublicKey` for signature verification.
-///
-/// The wecanencrypt keystore preserves whatever bytes were originally
-/// imported — `import_key(armored_string.as_bytes())` round-trips as
-/// armored, `import_key(binary_secret)` round-trips as binary. We must
-/// handle both, for both public-only and secret-bearing entries.
-fn parse_verifying_cert(cert_data: &[u8]) -> Result<SignedPublicKey> {
-    if let Ok((cert, _headers)) = SignedPublicKey::from_armor_single(Cursor::new(cert_data)) {
-        return Ok(cert);
-    }
-    if let Ok((cert, _headers)) = SignedPublicKey::from_reader_single(Cursor::new(cert_data)) {
-        return Ok(cert);
-    }
-    if let Ok((secret, _headers)) = SignedSecretKey::from_armor_single(Cursor::new(cert_data)) {
-        return Ok(secret.into());
-    }
-
-    let (secret, _headers) = SignedSecretKey::from_reader_single(Cursor::new(cert_data))
-        .map_err(|e| Error::KeyStore(format!("failed to parse signer cert from keystore: {e}")))?;
-    Ok(secret.into())
-}
-
-fn verify_signature_with_cert(
-    cert: &SignedPublicKey,
-    issuer_ids: &[String],
-    sig: &pgp::packet::Signature,
-    normalized_text: &[u8],
-) -> bool {
-    if issuer_matches_key(
-        issuer_ids,
-        &hex::encode(cert.primary_key.fingerprint().as_bytes()).to_uppercase(),
-        &hex::encode(cert.primary_key.legacy_key_id()).to_uppercase(),
-    ) && sig.verify(&cert.primary_key, normalized_text).is_ok()
-    {
-        return true;
-    }
-
-    cert.public_subkeys.iter().any(|subkey| {
-        issuer_matches_key(
-            issuer_ids,
-            &hex::encode(subkey.fingerprint().as_bytes()).to_uppercase(),
-            &hex::encode(subkey.legacy_key_id()).to_uppercase(),
-        ) && sig.verify(subkey, normalized_text).is_ok()
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use std::num::NonZeroU32;
+
+    use pgp::composed::SignedSecretKey;
+    use pgp::packet::{SignatureConfig, SignatureType, Subpacket, SubpacketData};
+    use pgp::types::{ExpirationDuration, KeyDetails, Password, SigningKey, Timestamp};
+
     use super::*;
+    use crate::revocation::issuer_matches_key;
     use crate::revocation::test_support::{parse_secret_key, revoke_subkey};
     use crate::test_support::{alice_key, alice_with_secret_store, in_memory_store};
 
@@ -348,11 +317,16 @@ mod tests {
         let weird = "A\r\t\x07\x1bB";
         assert_eq!(sanitize_uid_for_status(weird), "AB");
 
-        // Benign UIDs pass through unchanged.
-        assert_eq!(
-            sanitize_uid_for_status("Alice <alice@example.com>"),
-            "Alice <alice@example.com>"
-        );
+        // Unicode separators split lines in some consumers. Bidirectional
+        // controls reorder the displayed text.
+        let unicode = "E\u{85}v\u{2028}i\u{2029}l\u{202a}\u{202e}\u{2066}\u{2069}";
+        assert_eq!(sanitize_uid_for_status(unicode), "Evil");
+
+        // Benign UIDs pass through unchanged, including a zero-width
+        // non-joiner, which Persian needs.
+        for uid in ["Alice <alice@example.com>", "Zoë 山田", "می\u{200c}خواهم"] {
+            assert_eq!(sanitize_uid_for_status(uid), uid);
+        }
     }
 
     #[test]
@@ -552,24 +526,167 @@ mod tests {
         assert!(matches!(err, Error::Verify(_)));
     }
 
+    /// Find the subkey with exactly one of the sign and authentication flags.
+    fn subkey(key: &SignedSecretKey, sign: bool) -> &pgp::packet::SecretSubkey {
+        &key.secret_subkeys
+            .iter()
+            .find(|subkey| {
+                let flags = subkey.signatures[0].key_flags();
+                flags.sign() == sign && flags.authentication() != sign
+            })
+            .expect("test key must have the subkey")
+            .key
+    }
+
+    /// Sign `data` with chosen issuer hints and times.
+    fn sign_with(
+        signer: &impl SigningKey,
+        typ: SignatureType,
+        data: &[u8],
+        created: u32,
+        lifetime: Option<u32>,
+        hints: (Vec<SubpacketData>, Vec<SubpacketData>),
+    ) -> Signature {
+        let mut config = SignatureConfig::from_key(&mut rand::rng(), signer, typ).unwrap();
+        let mut hashed = hints.0;
+        hashed.push(SubpacketData::SignatureCreationTime(Timestamp::from_secs(
+            created,
+        )));
+        hashed.extend(lifetime.map(|secs| {
+            SubpacketData::SignatureExpirationTime(ExpirationDuration::from_secs(
+                NonZeroU32::new(secs).unwrap(),
+            ))
+        }));
+        let regular = |data| Subpacket::regular(data).unwrap();
+        config.hashed_subpackets = hashed.into_iter().map(regular).collect();
+        config.unhashed_subpackets = hints.1.into_iter().map(regular).collect();
+        config.sign(signer, &Password::from("pw"), data).unwrap()
+    }
+
+    /// Verify signatures from `make` as detached and as cleartext signatures.
+    fn verify_both(
+        store: &KeyStore,
+        make: &dyn Fn(SignatureType, &[u8]) -> Signature,
+    ) -> [VerifyOutcome; 2] {
+        let detached = DetachedSignature::new(make(SignatureType::Binary, b"hello"))
+            .to_bytes()
+            .unwrap();
+        let cleartext = CleartextSignedMessage::new_many("hello\nworld", |text| {
+            Ok(vec![make(SignatureType::Text, text.as_bytes())])
+        })
+        .unwrap()
+        .to_armored_string(None.into())
+        .unwrap();
+        [
+            verify_detached(store, b"hello", &detached).unwrap(),
+            verify_inline(store, cleartext.as_bytes()).unwrap(),
+        ]
+    }
+
     #[test]
-    fn verifier_prefers_first_full_fingerprint_and_falls_back_to_primary() {
-        let key = alice_key("");
-        let info = wecanencrypt::parse_key_bytes(&key.secret_key, true).unwrap();
-        let key_id = "ab".repeat(8);
-        for size in [20, 32] {
-            let fp = "cd".repeat(size);
-            let outcome =
-                good_signature(info.clone(), &[key_id.clone(), fp.clone(), "ef".repeat(20)]);
-            assert!(
-                matches!(outcome, VerifyOutcome::Good { verifier_fingerprint, .. }
-                if verifier_fingerprint == fp.to_uppercase())
-            );
+    /// A signer must not be able to claim another key's fingerprint.
+    fn issuer_hints_do_not_change_verifier_fingerprint() {
+        let (mallory, store) = alice_with_secret_store();
+        let mallory = parse_secret_key(&mallory.secret_key);
+        let signer = subkey(&mallory, true);
+        let primary_fp = hex::encode_upper(mallory.primary_key.fingerprint().as_bytes());
+        let signer_fp = hex::encode_upper(signer.fingerprint().as_bytes());
+        // The boss's key is not in the store.
+        let boss = parse_secret_key(&alice_key("pw").secret_key);
+        let fake = SubpacketData::IssuerFingerprint(boss.primary_key.fingerprint());
+        let own_id = SubpacketData::IssuerKeyId(signer.legacy_key_id());
+        let now = Timestamp::now().as_secs();
+
+        for hints in [
+            (vec![fake.clone()], vec![own_id.clone()]),
+            // Unhashed hints can be added by anyone after signing.
+            (vec![], vec![fake.clone(), own_id.clone()]),
+        ] {
+            for outcome in verify_both(&store, &|typ, data| {
+                sign_with(signer, typ, data, now, None, hints.clone())
+            }) {
+                match outcome {
+                    VerifyOutcome::Good {
+                        key_info,
+                        verifier_fingerprint,
+                    } => {
+                        assert_eq!(verifier_fingerprint, signer_fp);
+                        assert_eq!(key_info.fingerprint, primary_fp);
+                    }
+                    other => panic!("expected Good, got {other:?}"),
+                }
+            }
         }
-        let outcome = good_signature(info.clone(), &[key_id]);
+    }
+
+    #[test]
+    /// Detached and cleartext verification must apply the same policy.
+    fn detached_and_inline_enforce_the_same_signature_policy() {
+        let (key, store) = alice_with_secret_store();
+        let key = parse_secret_key(&key.secret_key);
+        // Not earlier than the subkey bindings, so only the property under
+        // test can make a signature invalid.
+        let now = Timestamp::now().as_secs();
+        let signer = subkey(&key, true);
+        let auth = subkey(&key, false);
+        let hint = |fp| (vec![SubpacketData::IssuerFingerprint(fp)], vec![]);
+
+        let check = |name: &str, good: bool, make: &dyn Fn(SignatureType, &[u8]) -> Signature| {
+            for outcome in verify_both(&store, make) {
+                match outcome {
+                    VerifyOutcome::Good { .. } => assert!(good, "{name}: got Good"),
+                    VerifyOutcome::Bad { .. } => assert!(!good, "{name}: got Bad"),
+                    other => panic!("{name}: got {other:?}"),
+                }
+            }
+        };
+        let by_signer = |created, lifetime| {
+            move |typ, data: &[u8]| {
+                let hints = hint(signer.fingerprint());
+                sign_with(signer, typ, data, created, lifetime, hints)
+            }
+        };
+        check("live", true, &by_signer(now, Some(3600)));
+        check("expired", false, &|typ, data| {
+            let signature = by_signer(now, Some(1))(typ, data);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            signature
+        });
+        check("future", false, &by_signer(now + 3600, None));
+        check("authentication subkey", false, &|typ, data| {
+            sign_with(auth, typ, data, now, None, hint(auth.fingerprint()))
+        });
+    }
+
+    #[test]
+    /// A later valid signature must count even if an earlier one is bad.
+    fn verify_inline_finds_good_signature_after_bad_and_unknown() {
+        let (alice, store) = alice_with_secret_store();
+        let alice = parse_secret_key(&alice.secret_key);
+        let stranger = parse_secret_key(&alice_key("pw").secret_key);
+        let now = Timestamp::now().as_secs();
+        let sign = |key: &SignedSecretKey, data: &[u8]| {
+            let signer = subkey(key, true);
+            let hints = (
+                vec![SubpacketData::IssuerFingerprint(signer.fingerprint())],
+                vec![],
+            );
+            sign_with(signer, SignatureType::Text, data, now, None, hints)
+        };
+        let message = CleartextSignedMessage::new_many("hello", |text| {
+            Ok(vec![
+                sign(&stranger, text.as_bytes()),
+                sign(&alice, b"other text"),
+                sign(&alice, text.as_bytes()),
+            ])
+        })
+        .unwrap()
+        .to_armored_string(None.into())
+        .unwrap();
+        let outcome = verify_inline(&store, message.as_bytes()).unwrap();
         assert!(
-            matches!(outcome, VerifyOutcome::Good { verifier_fingerprint, .. }
-            if verifier_fingerprint == info.fingerprint.to_uppercase())
+            matches!(outcome, VerifyOutcome::Good { .. }),
+            "got {outcome:?}"
         );
     }
 }

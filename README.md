@@ -43,6 +43,14 @@ dispatch, and (optionally) WKD fetch + VKS upload/verify.
   verification. WKD connects directly over HTTPS without system proxies
   and requires a live, self-certified user ID matching the email address.
 
+## Upgrading to 0.5.3
+
+`verify_inline` now rejects expired and future-dated signatures and
+signatures from keys that may not sign, as `verify_detached` already did.
+In both functions, `verifier_fingerprint` is now always the key that
+verified the signature. Earlier versions copied it from the signature, so
+do not rely on fingerprints they reported.
+
 ## Upgrading to 0.5.2
 
 If your application passes types such as `KeyStore` or `KeyInfo` between

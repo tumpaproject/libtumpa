@@ -25,9 +25,14 @@
 //! card rows for the fingerprint; callers that don't have a keystore
 //! handle (e.g. `tcli describe <file>` parsing a raw cert) call
 //! [`format_key_info`] directly and skip the cards footer.
+//!
+//! User IDs are untrusted text, so control characters are removed. Otherwise
+//! a User ID could add lines that look like another key.
 
 use wecanencrypt::keystore::StoredCardKey;
 use wecanencrypt::KeyInfo;
+
+use crate::verify::sanitize_uid_for_status;
 
 const TIME_FMT: &str = "%Y-%m-%d %H:%M:%S UTC";
 
@@ -98,7 +103,11 @@ pub fn format_key_info(key_data: &[u8], key_info: &KeyInfo) -> String {
             } else {
                 "          "
             };
-            out.push_str(&format!("       {}{}\n", prefix, uid.value));
+            out.push_str(&format!(
+                "       {}{}\n",
+                prefix,
+                sanitize_uid_for_status(&uid.value)
+            ));
         }
     }
 
@@ -211,6 +220,18 @@ mod tests {
             .find(|l| l.contains("Alice <alice@example.com>"))
             .expect("uid present");
         assert!(uid_line.contains("[primary]"), "got: {uid_line}");
+    }
+
+    #[test]
+    fn uid_cannot_add_lines_or_escape_codes() {
+        let uid = "Eve <eve@example.com>\npub  AAAA  Trusted CA\x1b[31m";
+        let gen = create_key_simple("pw", &[uid]).unwrap();
+        let bytes = gen.public_key.into_bytes();
+        let info = parse_key_bytes(&bytes, false).unwrap();
+        let out = format_key_info(&bytes, &info);
+        assert_eq!(out.lines().filter(|l| l.starts_with("pub")).count(), 1);
+        assert!(!out.contains('\x1b'));
+        assert!(out.contains("Eve <eve@example.com>pub  AAAA  Trusted CA[31m\n"));
     }
 
     #[test]
